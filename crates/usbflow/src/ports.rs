@@ -1,0 +1,571 @@
+//! Node-side port manager.
+//!
+//! A node is defined by physical USB ports, not by a particular device. For
+//! every selected busid the manager:
+//!
+//! 1. keeps the busid in `usbip-host/match_busid` even while the port is empty;
+//! 2. claims whatever device appears on that port immediately;
+//! 3. never restores a local driver while the port is enabled, so a device
+//!    that re-enumerates in another mode is exported again without a userspace
+//!    bind/unbind cycle.
+//!
+//! Disabling a port is the only path that restores the normal driver.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+
+use crate::control::{DeviceSnapshot, PortState};
+use crate::daemon_state::{load_or_default, now_millis, save, NodeState};
+use crate::export;
+use crate::sysfs::{is_safe_busid, LocalDevice, Sysfs, USBIP_HOST_DRIVER};
+use crate::system;
+
+const BIND_RETRY: Duration = Duration::from_millis(500);
+
+struct Inner {
+    state: NodeState,
+    errors: BTreeMap<String, String>,
+    last_bind: BTreeMap<String, Instant>,
+}
+
+pub struct PortManager {
+    sysfs: Sysfs,
+    state_path: PathBuf,
+    modprobe: bool,
+    ops: Mutex<()>,
+    inner: Mutex<Inner>,
+    version: AtomicU64,
+    stopping: AtomicBool,
+}
+
+impl PortManager {
+    pub fn new(sysfs: Sysfs, state_path: PathBuf, modprobe: bool) -> Result<Self> {
+        let state: NodeState = load_or_default(&state_path)?;
+        Ok(Self {
+            sysfs,
+            state_path,
+            modprobe,
+            ops: Mutex::new(()),
+            inner: Mutex::new(Inner {
+                state,
+                errors: BTreeMap::new(),
+                last_bind: BTreeMap::new(),
+            }),
+            version: AtomicU64::new(1),
+            stopping: AtomicBool::new(false),
+        })
+    }
+
+    pub fn sysfs(&self) -> &Sysfs {
+        &self.sysfs
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
+    }
+
+    fn bump(&self) {
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn clients(&self) -> Vec<String> {
+        self.lock().state.clients.clone()
+    }
+
+    pub fn set_clients(&self, clients: Vec<String>) -> Result<()> {
+        let mut dirty = false;
+        {
+            let mut inner = self.lock();
+            if inner.state.clients != clients {
+                inner.state.clients = clients;
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.save()?;
+            self.bump();
+        }
+        Ok(())
+    }
+
+    pub fn add_client(&self, endpoint: &str) -> Result<()> {
+        let endpoint = crate::client::Endpoint::parse(endpoint)
+            .with_context(|| format!("invalid client endpoint {endpoint:?}"))?
+            .display();
+        let mut inner = self.lock();
+        if !inner.state.clients.iter().any(|c| c == &endpoint) {
+            inner.state.clients.push(endpoint);
+            drop(inner);
+            self.save()?;
+            self.bump();
+        }
+        Ok(())
+    }
+
+    pub fn remove_client(&self, endpoint: &str) -> Result<()> {
+        let mut inner = self.lock();
+        let before = inner.state.clients.len();
+        inner.state.clients.retain(|c| c != endpoint);
+        let changed = before != inner.state.clients.len();
+        drop(inner);
+        if changed {
+            self.save()?;
+            self.bump();
+        }
+        Ok(())
+    }
+
+    pub fn enabled_ports(&self) -> Vec<String> {
+        self.lock().state.enabled_ports.iter().cloned().collect()
+    }
+
+    pub fn is_enabled(&self, busid: &str) -> bool {
+        self.lock().state.enabled_ports.contains(busid)
+    }
+
+    fn save(&self) -> Result<()> {
+        let state = self.lock().state.clone();
+        save(&self.state_path, &state)
+    }
+
+    /// Arm everything that was enabled in the previous run.
+    pub fn start(&self) {
+        let enabled = self.enabled_ports();
+        for busid in enabled {
+            let _guard = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = self.enable_locked(&busid) {
+                tracing::error!(%busid, error = %err, "cannot arm USB port");
+                self.set_error(&busid, format!("{err:#}"));
+            }
+        }
+        self.bump();
+    }
+
+    pub fn set_enabled(&self, busid: &str, enabled: bool) -> Result<()> {
+        if !is_safe_busid(busid) {
+            bail!("invalid busid {busid:?}");
+        }
+        if self.stopping.load(Ordering::Relaxed) {
+            bail!("the node is shutting down");
+        }
+        let _guard = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopping.load(Ordering::Relaxed) {
+            bail!("the node is shutting down");
+        }
+        if enabled {
+            self.enable_locked(busid)?;
+            let mut inner = self.lock();
+            inner.state.enabled_ports.insert(busid.to_string());
+            inner.errors.remove(busid);
+            drop(inner);
+            self.save()?;
+            tracing::info!(busid, "USB port enabled");
+        } else {
+            // Drop it from the selected set *before* restoring the driver so
+            // the monitor thread cannot re-arm and re-bind it in the window
+            // between the two operations.
+            {
+                let mut inner = self.lock();
+                inner.state.enabled_ports.remove(busid);
+                inner.errors.remove(busid);
+                inner.last_bind.remove(busid);
+            }
+            self.save()?;
+            self.disable_locked(busid)?;
+            tracing::info!(busid, "USB port disabled");
+        }
+        self.bump();
+        Ok(())
+    }
+
+    fn ensure_host(&self) -> Result<()> {
+        if self.sysfs.usbip_host_dir().is_dir() {
+            return Ok(());
+        }
+        if !system::ensure_module("usbip-host", self.modprobe)? {
+            bail!(
+                "kernel driver usbip-host is not available; install the usbip kernel modules \
+                 and run `modprobe usbip-host`"
+            );
+        }
+        if !self.sysfs.usbip_host_dir().is_dir() {
+            bail!("usbip-host driver did not appear under /sys/bus/usb/drivers");
+        }
+        Ok(())
+    }
+
+    fn enable_locked(&self, busid: &str) -> Result<()> {
+        if !is_safe_busid(busid) {
+            bail!("invalid busid {busid:?}");
+        }
+        self.ensure_host()?;
+        export::arm(&self.sysfs, busid)?;
+        if let Some(dev) = self.sysfs.find(busid)? {
+            if dev.is_virtual() {
+                bail!("refusing to export a device on the virtual vhci controller");
+            }
+            if dev.device.b_device_class == 0x09 {
+                bail!("hubs are not exported; select a downstream port instead");
+            }
+            if dev.driver.as_deref() != Some(USBIP_HOST_DRIVER) {
+                export::bind(&self.sysfs, busid, self.modprobe)
+                    .with_context(|| format!("cannot claim {busid} for usbip-host"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn disable_locked(&self, busid: &str) -> Result<()> {
+        if !is_safe_busid(busid) {
+            bail!("invalid busid {busid:?}");
+        }
+        if let Some(dev) = self.sysfs.find(busid)? {
+            if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
+                export::unbind(&self.sysfs, busid, None)
+                    .with_context(|| format!("cannot release {busid} from usbip-host"))?;
+            }
+        }
+        if self.sysfs.usbip_host_dir().is_dir() && export::is_armed(&self.sysfs, busid) {
+            let _ = export::disarm(&self.sysfs, busid);
+        }
+        Ok(())
+    }
+
+    /// Reconcile the kernel with the selected port set. Called on every uevent
+    /// and on a short poll fallback.
+    pub fn sync(&self) {
+        if self.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        let enabled: BTreeSet<String> = self.enabled_ports().into_iter().collect();
+        let stale = export::armed_busids(&self.sysfs)
+            .into_iter()
+            .any(|busid| !enabled.contains(&busid));
+        if enabled.is_empty() && !stale {
+            return;
+        }
+        if !enabled.is_empty() && self.ensure_host().is_err() {
+            for busid in &enabled {
+                self.set_error(busid, "usbip-host is not available".into());
+            }
+            return;
+        }
+
+        // Serialize with enable/disable so a restore cannot be undone by a
+        // concurrent reconcile pass.
+        let _guard = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        // The selection may have changed while we waited for the lock.
+        let enabled: BTreeSet<String> = self.enabled_ports().into_iter().collect();
+
+        // A port that was disabled while empty stays in the kernel match table
+        // (the kernel only clears `ADDED` entries via `rebind`). Release any
+        // device that appears on such a port before it is hijacked for long.
+        for busid in export::armed_busids(&self.sysfs) {
+            if !enabled.contains(&busid) {
+                self.release_stale(&busid);
+            }
+        }
+
+        for busid in enabled {
+            if !export::is_armed(&self.sysfs, &busid) {
+                if let Err(err) = export::arm(&self.sysfs, &busid) {
+                    self.set_error(&busid, format!("{err:#}"));
+                    continue;
+                }
+                tracing::info!(%busid, "re-armed USB port");
+                self.bump();
+            }
+
+            let dev = match self.sysfs.find(&busid) {
+                Ok(dev) => dev,
+                Err(err) => {
+                    self.set_error(&busid, format!("{err:#}"));
+                    continue;
+                }
+            };
+            let Some(dev) = dev else {
+                self.clear_error(&busid);
+                continue;
+            };
+            if dev.is_virtual() {
+                self.set_error(&busid, "virtual vhci device ignored".into());
+                continue;
+            }
+            if dev.device.b_device_class == 0x09 {
+                self.set_error(&busid, "hub (select a downstream port)".into());
+                continue;
+            }
+            if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
+                self.clear_error(&busid);
+                continue;
+            }
+            if dev.is_in_use() {
+                continue;
+            }
+
+            let should_try = self
+                .lock()
+                .last_bind
+                .get(&busid)
+                .map(|at| at.elapsed() >= BIND_RETRY)
+                .unwrap_or(true);
+            if !should_try {
+                continue;
+            }
+            self.lock().last_bind.insert(busid.clone(), Instant::now());
+
+            match export::bind(&self.sysfs, &busid, self.modprobe) {
+                Ok(info) => {
+                    tracing::info!(
+                        %busid,
+                        previous_driver = ?info.original_driver,
+                        "claimed newly appeared USB device"
+                    );
+                    self.clear_error(&busid);
+                    self.bump();
+                }
+                Err(err) => {
+                    tracing::debug!(%busid, error = %err, "claim attempt failed");
+                    self.set_error(&busid, format!("{err:#}"));
+                }
+            }
+        }
+    }
+
+    /// Release a device that appeared on a port no longer in the selection.
+    ///
+    /// Only call this while the device is bound to `usbip-host`: the unbind
+    /// path only deletes a match entry after the driver is detached. An empty
+    /// port keeps its kernel entry (there is no safe userspace way to clear an
+    /// `ADDED` entry), but nothing is claimed until a device shows up.
+    fn release_stale(&self, busid: &str) {
+        let dev = match self.sysfs.find(busid) {
+            Ok(Some(dev)) => dev,
+            _ => return,
+        };
+        if dev.driver.as_deref() != Some(USBIP_HOST_DRIVER) {
+            return;
+        }
+        let should_try = self
+            .lock()
+            .last_bind
+            .get(busid)
+            .map(|at| at.elapsed() >= BIND_RETRY)
+            .unwrap_or(true);
+        if !should_try {
+            return;
+        }
+        self.lock()
+            .last_bind
+            .insert(busid.to_string(), Instant::now());
+        tracing::info!(%busid, "releasing device found on a disabled port");
+        match export::unbind(&self.sysfs, busid, None) {
+            Ok(driver) => {
+                tracing::info!(%busid, driver = ?driver, "restored local driver on disabled port");
+                self.bump();
+            }
+            Err(err) => {
+                tracing::warn!(%busid, error = %err, "cannot release device on a disabled port");
+            }
+        }
+    }
+
+    fn set_error(&self, busid: &str, error: String) {
+        let mut inner = self.lock();
+        if inner.errors.get(busid) != Some(&error) {
+            inner.errors.insert(busid.to_string(), error);
+            drop(inner);
+            self.bump();
+        }
+    }
+
+    fn clear_error(&self, busid: &str) {
+        let mut inner = self.lock();
+        if inner.errors.remove(busid).is_some() {
+            drop(inner);
+            self.bump();
+        }
+    }
+
+    /// State published to clients: selected ports only.
+    pub fn client_snapshot(&self) -> Vec<PortState> {
+        let enabled: BTreeSet<String> = self.lock().state.enabled_ports.clone();
+        let errors = self.lock().errors.clone();
+        let mut out = Vec::new();
+        for busid in &enabled {
+            let dev = self.sysfs.find(busid).ok().flatten();
+            out.push(port_state(busid, true, dev.as_ref(), errors.get(busid)));
+        }
+        sort_ports(&mut out);
+        out
+    }
+
+    /// State for the node dashboard: current devices, empty physical ports and
+    /// every enabled port.
+    pub fn ui_snapshot(&self) -> Vec<PortState> {
+        let enabled: BTreeSet<String> = self.lock().state.enabled_ports.clone();
+        let errors = self.lock().errors.clone();
+        let mut map: BTreeMap<String, PortState> = BTreeMap::new();
+
+        if let Ok(devices) = self.sysfs.devices() {
+            for dev in devices {
+                if dev.is_virtual() {
+                    continue;
+                }
+                let busid = dev.device.busid.clone();
+                let is_enabled = enabled.contains(&busid);
+                map.insert(
+                    busid.clone(),
+                    port_state(&busid, is_enabled, Some(&dev), errors.get(&busid)),
+                );
+            }
+        }
+        if let Ok(ports) = self.sysfs.physical_ports() {
+            for port in ports {
+                map.entry(port.busid.clone()).or_insert_with(|| {
+                    let mut state =
+                        PortState::empty(port.busid.clone(), enabled.contains(&port.busid));
+                    state.updated_at = now_millis();
+                    state
+                });
+            }
+        }
+        for busid in &enabled {
+            map.entry(busid.clone()).or_insert_with(|| {
+                let mut state = PortState::empty(busid.clone(), true);
+                state.error = errors.get(busid).cloned();
+                state.updated_at = now_millis();
+                state
+            });
+        }
+
+        let mut out: Vec<PortState> = map.into_values().collect();
+        sort_ports(&mut out);
+        out
+    }
+
+    /// Called on graceful shutdown: restore local drivers, but keep the
+    /// selected ports persisted for the next start.
+    pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let _guard = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = self.enabled_ports();
+        for busid in enabled {
+            if let Err(err) = self.disable_locked(&busid) {
+                tracing::warn!(%busid, error = %err, "cannot restore driver at shutdown");
+            }
+        }
+    }
+
+    pub fn describe(&self, busid: &str) -> String {
+        let enabled = self.is_enabled(busid);
+        match self.sysfs.find(busid) {
+            Ok(Some(dev)) => format!(
+                "{} ({}) driver={:?} enabled={}",
+                dev.vid_pid(),
+                dev.device.speed_name(),
+                dev.driver,
+                enabled
+            ),
+            Ok(None) => format!("empty enabled={enabled}"),
+            Err(err) => format!("error: {err:#}"),
+        }
+    }
+}
+
+fn port_state(
+    busid: &str,
+    enabled: bool,
+    dev: Option<&LocalDevice>,
+    error: Option<&String>,
+) -> PortState {
+    match dev {
+        Some(dev) => PortState {
+            busid: busid.to_string(),
+            enabled,
+            present: true,
+            exported: dev.is_exported(),
+            in_use: dev.is_in_use(),
+            is_hub: dev.device.b_device_class == 0x09,
+            device: Some(device_snapshot(dev)),
+            error: error.cloned(),
+            updated_at: now_millis(),
+        },
+        None => {
+            let mut state = PortState::empty(busid, enabled);
+            state.error = error.cloned();
+            state
+        }
+    }
+}
+
+pub fn device_snapshot(dev: &LocalDevice) -> DeviceSnapshot {
+    DeviceSnapshot {
+        busid: dev.device.busid.clone(),
+        vid: dev.device.id_vendor,
+        pid: dev.device.id_product,
+        vid_pid: dev.vid_pid(),
+        product: dev.product.clone(),
+        manufacturer: dev.manufacturer.clone(),
+        serial: dev.serial.clone(),
+        speed: dev.device.speed_name().to_string(),
+        busnum: dev.device.busnum,
+        devnum: dev.device.devnum,
+        interfaces: dev.interfaces.len(),
+        is_hub: dev.device.b_device_class == 0x09,
+    }
+}
+
+fn sort_ports(ports: &mut [PortState]) {
+    ports.sort_by(|a, b| natural_cmp(&a.busid, &b.busid));
+}
+
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn parts(s: &str) -> Vec<u64> {
+        s.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|p| p.parse().ok())
+            .collect()
+    }
+    parts(a).cmp(&parts(b)).then_with(|| a.cmp(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn empty_port_can_be_armed_and_disarmed() {
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("bus/usb/drivers/usbip-host");
+        fs::create_dir_all(&host).unwrap();
+        fs::write(host.join("match_busid"), "").unwrap();
+        let state_path = root.path().join("state.json");
+        let manager = PortManager::new(Sysfs::with_root(root.path()), state_path, false).unwrap();
+
+        manager.set_enabled("1-4", true).unwrap();
+        assert!(manager.is_enabled("1-4"));
+        assert!(export::is_armed(&manager.sysfs, "1-4"));
+        assert_eq!(manager.client_snapshot()[0].busid, "1-4");
+        assert!(!manager.client_snapshot()[0].present);
+
+        manager.set_enabled("1-4", false).unwrap();
+        assert!(!manager.is_enabled("1-4"));
+        // A real sysfs attribute removes the entry on `del`; the fake file
+        // just records the command.
+        let match_busid = fs::read_to_string(host.join("match_busid")).unwrap();
+        assert_eq!(match_busid, "del 1-4");
+    }
+}

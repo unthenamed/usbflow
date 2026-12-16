@@ -272,3 +272,89 @@ Ditulis atomik (`tmp` + `rename`, mode `0600`). Karena berada di `/run`, state h
 4. **Metrik** Prometheus: sesi aktif, byte URB dari `/sys/.../urbnum`, error.
 5. **Fallback userspace** untuk server tanpa modul `usbip-host`.
 6. **Peningkatan UX**: system tray, notifikasi desktop, profile per device.
+
+## 10. Mode v2: node/client dan identitas port fisik
+
+Mode klasik (bagian 1–9) memilih **device** lewat busid saat import. Mode v2 memindahkan keputusan ke **port fisik** supaya device yang dicabut/colok atau berganti mode tetap tertangkap.
+
+### 10.1 Port sebagai unit ekspor
+
+Port root hub selalu ada, bahkan saat kosong:
+
+```
+/sys/bus/usb/devices/usb1/1-0:1.0/usb1-port3   -> busid 1-3
+```
+
+`usbflow-node` meng-enumerasi direktori `usb<N>-port<M>` (butuh `-L`/canonicalize karena entri `/sys/bus/usb/devices` adalah symlink) dan menampilkan port kosong di dashboard. Saat user mencentang port:
+
+```bash
+echo "add 1-3" > /sys/bus/usb/drivers/usbip-host/match_busid
+```
+
+Entri `match_busid` dipertahankan selama port aktif. `stub_probe()` di kernel akan mengklaim device apa pun yang muncul di `1-3` **saat enumerasi**, sebelum udev atau daemon Rust sempat bereaksi. Inilah jalur cepat untuk mode transien. Daemon tetap menjalankan `sync()` setiap uevent/200 ms sebagai jaring pengaman:
+- bila entri hilang, `arm()` mengembalikannya;
+- bila device ada tetapi driver bukan `usbip-host`, `bind()` dipanggil;
+- hub dan device di `vhci_hcd` tidak pernah diklaim.
+
+Menonaktifkan port menghapusnya dari set aktif **sebelum** memanggil `unbind`, lalu `export::unbind()` melepas sesi (`usbip_sockfd = -1`), unbind `usbip-host`, `del match_busid`, dan `rebind` agar driver normal (`usb`, `usbhid`, ...) kembali. Urutan state-dulu ini penting: monitor thread tidak boleh meng-arm ulang port di antara restore dan update state. `export::unbind()` juga menolak menghapus entri `match_busid` bila device masih terikat: `del` pada entri yang terikat membuat status kernel `REMOV` dan `stub_disconnect()` berikutnya menabrak `BUG()`.
+
+Satu batasan kernel: `del` hanya benar-benar menghapus entri berstatus `OTHER` (yang diset oleh atribut `rebind`). Port kosong yang di-disarm tetap tercantum di `match_busid` dengan status `ADDED`. Node menanganinya lewat `sync()`: setiap busid yang ter-arm tetapi tidak ada di selection dilepas segera setelah device muncul (`release_stale()`), sehingga driver lokal kembali dan client tidak pernah melihat port itu. `rebind` tidak pernah dipanggil saat device tidak ada karena kernel menyimpan pointer `udev` yang bisa sudah tidak valid.
+
+Node sengaja **tidak** meng-unbind saat client putus (`auto_unbind = false`). Port tetap siap untuk device/mode berikutnya.
+
+### 10.2 Kontrol node → client
+
+Node mendial client (NAT-friendly), bukan sebaliknya:
+
+```
+node                                          client
+  │ TCP connect ke client.listen ──────────────►│
+  │ "USBFLOW/1 AUTH <token>\n" ────────────────►│
+  │ ◄──────────────────────────── "USBFLOW/1 OK"│
+  │ {"type":"hello", node_id, usbip_port, ...} ►│  daftar node + port
+  │ ◄────────── {"type":"welcome","approved":…} │  approve/pending/reject
+  │ {"type":"ping"} / {"type":"state"} ────────►│  push perubahan
+  │ ◄──────────────────────────── {"type":"pong"}│
+```
+
+Pesan adalah satu baris JSON (`serde` tagged enum). Batas satu baris 256 KiB. `state` dikirim hanya ketika snapshot port berubah, sehingga client tidak perlu polling untuk melihat device baru.
+
+`welcome.approved = false` berarti node terdaftar tetapi port belum boleh dipakai. Client dapat menyetujui/menolak kapan saja; keputusan disimpan di `client.json` dan dikirim ulang lewat `welcome`.
+
+### 10.3 Client: rekonsiliasi attach
+
+Setiap 100 ms client membandingkan keinginan dengan kenyataan:
+
+1. **Keinginan**: node `approved && enabled && connected`, port `client_enabled && present && !hub`, dan device punya identitas.
+2. **Kenyataan**: entri `Slot` di memori berisi vhci port, `device_key`, status, dan waktu retry.
+3. Bila `device_key` berubah (devnum, busid, speed, atau vid:pid berubah), vhci lama di-detach lalu device baru di-import dan di-attach ke port yang sama bila memungkinkan.
+4. Bila vhci port hilang dari `status` (node restart, sesi USB/IP putus), slot ditandai error dan di-attach ulang pada tick berikutnya.
+5. Bila port hilang sebentar (mode switch), vhci dibiarkan sampai `ABSENT_GRACE = 300 ms`; setelah itu di-detach.
+6. Bila node putus, device dipertahankan selama `offline_grace_secs`; lewat itu semua slot node di-detach.
+
+`device_key` dibentuk dari `busid:vid:pid:devnum:busnum:speed`. `devnum` berubah setiap re-enumerasi, jadi mode switch selalu terdeteksi walaupun busid tetap.
+
+Attach memakai `client::attach()` yang sama dengan CLI: handshake USB/IP di userspace, lalu fd ditulis ke `vhci_hcd.0/attach`. Setelah itu kernel memiliki socket; client hanya memantau status.
+
+### 10.4 Dashboard
+
+Kedua daemon menjalankan HTTP/1.1 minimal (tanpa framework, tanpa TLS) di `web_listen`:
+
+| Endpoint | Node | Client |
+|---|---|---|
+| `GET /` | dashboard port + client | dashboard node + port |
+| `GET /api/state` | snapshot JSON | snapshot JSON |
+| `POST /api/ports` | aktif/nonaktifkan port | aktif/nonaktifkan attach port |
+| `POST /api/clients` | tambah/hapus endpoint client | — |
+| `POST /api/nodes` | — | approve/reject/enable/disable/detach |
+| `POST /api/settings` | — | toggle auto-approve |
+
+Default bind `127.0.0.1`. Bila dashboard diekspos ke VPN, lindungi dengan firewall; tidak ada autentikasi HTTP karena kontrol penuh tetap memerlukan akses ke mesin.
+
+### 10.5 Batas dan keamanan
+
+- Token yang sama melindungi kontrol dan USB/IP; tetap bukan enkripsi data.
+- Node dan client berjalan sebagai root karena menulis sysfs; dashboard tidak boleh diekspos ke internet.
+- Satu port fisik hanya bisa dipakai satu client pada satu waktu.
+- Mode device yang lebih pendek dari waktu enumerasi + import tetap bisa terlewat; pre-arm memperkecil jendela, bukan menghilangkannya.
+- Restart daemon akan menutup sesi kernel; client akan attach ulang otomatis.

@@ -1,7 +1,7 @@
 //! USB/IP client: remote list/import plus local vhci attach.
 
 use std::io::{self, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
@@ -71,6 +71,15 @@ impl Endpoint {
         } else {
             format!("{}:{}", self.host, self.port)
         }
+    }
+
+    /// Resolve the endpoint to its first address.
+    pub fn resolve_one(&self) -> Result<SocketAddr> {
+        (self.host.as_str(), self.port)
+            .to_socket_addrs()
+            .with_context(|| format!("cannot resolve {}", self.display()))?
+            .next()
+            .with_context(|| format!("{} resolved to no address", self.display()))
     }
 
     fn connect(&self, timeout: Duration) -> Result<TcpStream> {
@@ -235,6 +244,11 @@ pub fn attach(
     };
 
     let fd = imported.stream.as_raw_fd();
+    // The kernel now owns the socket. Do not leak the handshake timeouts into
+    // the USB/IP data plane; SO_RCVTIMEO on an idle URB stream causes
+    // intermittent disconnects.
+    imported.stream.set_read_timeout(None).ok();
+    imported.stream.set_write_timeout(None).ok();
     vhci.attach(port.port, fd, &imported.device)?;
 
     // Dropping the stream closes our fd; the kernel grabbed a reference to
@@ -243,7 +257,7 @@ pub fn attach(
 
     let mut port = port;
     // Give the kernel a moment to mark the port as used and enumerate.
-    for _ in 0..20 {
+    for _ in 0..40 {
         if let Ok(ports) = vhci.ports() {
             if let Some(now) = ports.into_iter().find(|p| p.port == port.port) {
                 port = now;
@@ -253,6 +267,16 @@ pub fn attach(
             }
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if !port.is_used() {
+        // Do not report an attachment the kernel never activated: the daemon
+        // would keep a dead slot and never retry the import.
+        let _ = vhci.detach(port.port);
+        bail!(
+            "vhci port {} did not become active after attaching {}",
+            port.port,
+            imported.device.busid
+        );
     }
 
     Ok(AttachResult {

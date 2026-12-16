@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>usbflow node</title>
+<style>
+  :root {
+    --bg:#0d1117; --panel:#161b22; --line:#30363d; --text:#e6edf3;
+    --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922;
+    --bad:#f85149; --armed:#1f6feb;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  header { padding:20px 24px; border-bottom:1px solid var(--line);
+           display:flex; flex-wrap:wrap; gap:12px; align-items:baseline; }
+  h1 { font-size:18px; margin:0; letter-spacing:.5px; }
+  .sub { color:var(--muted); font-size:12px; }
+  main { padding:24px; max-width:1200px; margin:0 auto; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr));
+           gap:12px; margin-bottom:24px; }
+  .card { background:var(--panel); border:1px solid var(--line);
+          border-radius:8px; padding:14px 16px; }
+  .card .label { color:var(--muted); font-size:11px; text-transform:uppercase;
+                 letter-spacing:.8px; }
+  .card .value { font-size:16px; margin-top:4px; word-break:break-all; }
+  section { margin-bottom:28px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:1px;
+       color:var(--muted); margin:0 0 10px; }
+  table { width:100%; border-collapse:collapse; background:var(--panel);
+          border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  th,td { text-align:left; padding:9px 12px; border-bottom:1px solid var(--line);
+          vertical-align:top; }
+  tr:last-child td { border-bottom:0; }
+  th { font-size:11px; color:var(--muted); text-transform:uppercase;
+       letter-spacing:.7px; font-weight:600; }
+  .mono { font-variant-numeric:tabular-nums; }
+  .badge { display:inline-block; padding:1px 7px; border-radius:999px;
+           font-size:11px; border:1px solid var(--line); color:var(--muted); }
+  .badge.ok { color:var(--ok); border-color:#238636; }
+  .badge.warn { color:var(--warn); border-color:#9e6a03; }
+  .badge.bad { color:var(--bad); border-color:#da3633; }
+  .badge.armed { color:#79c0ff; border-color:var(--armed); }
+  .muted { color:var(--muted); }
+  .err { color:var(--bad); font-size:12px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  input[type=text] { background:#0d1117; border:1px solid var(--line);
+       color:var(--text); border-radius:6px; padding:7px 10px; min-width:260px;
+       font:inherit; }
+  button { background:#21262d; color:var(--text); border:1px solid var(--line);
+           border-radius:6px; padding:6px 11px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--accent); color:var(--accent); }
+  button.danger:hover { border-color:var(--bad); color:var(--bad); }
+  button.primary { background:#1f6feb; border-color:#1f6feb; }
+  button.primary:hover { background:#388bfd; color:#fff; }
+  input[type=checkbox] { width:16px; height:16px; accent-color:var(--accent); }
+  .empty { color:var(--muted); padding:16px; text-align:center;
+           border:1px dashed var(--line); border-radius:8px; }
+  .hint { color:var(--muted); font-size:12px; margin-top:10px; }
+  @media (max-width:700px) {
+    main { padding:14px; }
+    th:nth-child(4), td:nth-child(4), th:nth-child(5), td:nth-child(5) { display:none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>usbflow <span class="sub">node</span></h1>
+  <span class="sub" id="node-sub">memuat…</span>
+</header>
+<main>
+  <div class="cards">
+    <div class="card"><div class="label">Node ID</div><div class="value" id="node-id">—</div></div>
+    <div class="card"><div class="label">USB/IP listen</div><div class="value" id="usbip">—</div></div>
+    <div class="card"><div class="label">Port aktif</div><div class="value" id="port-count">0</div></div>
+    <div class="card"><div class="label">Client terhubung</div><div class="value" id="client-count">0</div></div>
+  </div>
+
+  <section>
+    <h2>Port USB</h2>
+    <div id="ports"></div>
+    <p class="hint">Centang port untuk menjadikannya node. Port tetap di-arm saat kosong,
+      jadi device yang dicabut/colok atau berganti mode langsung diekspor ulang.</p>
+  </section>
+
+  <section>
+    <h2>Client</h2>
+    <div id="clients"></div>
+    <div class="row" style="margin-top:12px">
+      <input type="text" id="client-input" placeholder="10.8.0.2:3241">
+      <button class="primary" onclick="addClient()">Tambah client</button>
+      <button onclick="refresh()">Segarkan</button>
+    </div>
+    <p class="hint">Node akan mendaftar ke client tersebut dan memilih client mana yang
+      boleh memakai port. Persetujuan akhir tetap di sisi client.</p>
+  </section>
+</main>
+
+<script>
+let state = null;
+
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
+  '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+}[c]));
+
+function badge(text, cls) {
+  return `<span class="badge ${cls || ''}">${esc(text)}</span>`;
+}
+
+function statusBadges(p) {
+  const out = [];
+  if (p.enabled) out.push(badge('armed', 'armed'));
+  if (p.present) out.push(badge('terpasang', 'ok'));
+  if (p.exported) out.push(badge('exported', 'ok'));
+  if (p.in_use) out.push(badge('in use', 'warn'));
+  if (p.is_hub) out.push(badge('hub', 'warn'));
+  if (p.error) out.push(badge('error', 'bad'));
+  return out.join(' ');
+}
+
+function renderPorts(ports) {
+  if (!ports.length) {
+    $('ports').innerHTML = '<div class="empty">Belum ada port terdeteksi.</div>';
+    return;
+  }
+  const rows = ports.map((p) => {
+    const d = p.device;
+    const name = d ? (d.product || '(tanpa nama)') : '<span class="muted">kosong</span>';
+    const vidpid = d ? `${d.vid_pid}` : '—';
+    const speed = d ? d.speed : '—';
+    const tipe = d && d.interfaces ? `${d.interfaces} iface` : '—';
+    const dis = p.is_hub ? 'disabled' : '';
+    return `<tr>
+      <td><input type="checkbox" ${p.enabled ? 'checked' : ''} ${dis}
+           onchange="togglePort('${esc(p.busid)}', this.checked)"></td>
+      <td class="mono">${esc(p.busid)}</td>
+      <td>${name}<div class="muted">${esc(vidpid)} · ${esc(speed)} · ${esc(tipe)}</div>
+          ${p.error ? `<div class="err">${esc(p.error)}</div>` : ''}</td>
+      <td>${statusBadges(p)}</td>
+      <td class="mono">${d ? esc(d.serial || '—') : '—'}</td>
+    </tr>`;
+  }).join('');
+  $('ports').innerHTML = `<table>
+    <thead><tr><th style="width:38px">On</th><th style="width:90px">Busid</th>
+    <th>Device</th><th style="width:220px">Status</th><th style="width:160px">Serial</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+function renderClients(clients) {
+  if (!clients.length) {
+    $('clients').innerHTML = '<div class="empty">Belum ada client. Tambahkan endpoint client di bawah.</div>';
+    return;
+  }
+  const rows = clients.map((c) => {
+    const cls = c.status === 'approved' ? 'ok'
+      : c.status === 'pending' ? 'warn'
+      : c.status === 'rejected' ? 'bad' : '';
+    const label = c.status === 'approved' ? 'approved'
+      : c.status === 'pending' ? 'menunggu persetujuan'
+      : c.status === 'rejected' ? 'ditolak' : 'offline';
+    return `<tr>
+      <td class="mono">${esc(c.endpoint)}</td>
+      <td>${badge(label, cls)} ${c.message ? `<span class="muted">${esc(c.message)}</span>` : ''}</td>
+      <td><button class="danger" onclick="removeClient('${esc(c.endpoint)}')">Hapus</button></td>
+    </tr>`;
+  }).join('');
+  $('clients').innerHTML = `<table>
+    <thead><tr><th>Endpoint</th><th>Status</th><th style="width:90px"></th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+function render() {
+  if (!state) return;
+  $('node-id').textContent = state.node.node_id;
+  $('node-sub').textContent = `${state.node.name} · v${state.node.version}`;
+  $('usbip').textContent = state.node.usbip_listen;
+  $('port-count').textContent = state.ports.filter((p) => p.enabled).length;
+  $('client-count').textContent = state.clients.filter((c) => c.status === 'approved').length;
+  renderPorts(state.ports);
+  renderClients(state.clients);
+}
+
+async function refresh() {
+  try {
+    const res = await fetch('/api/state', { cache: 'no-store' });
+    if (!res.ok) throw new Error(await res.text());
+    state = await res.json();
+    render();
+  } catch (err) {
+    $('node-sub').textContent = 'gagal memuat: ' + err.message;
+  }
+}
+
+async function post(path, body) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    alert('Gagal: ' + text);
+  }
+  await refresh();
+}
+
+function togglePort(busid, enabled) {
+  post('/api/ports', { busid, enabled });
+}
+
+function addClient() {
+  const endpoint = $('client-input').value.trim();
+  if (!endpoint) return;
+  post('/api/clients', { action: 'add', endpoint }).then(() => $('client-input').value = '');
+}
+
+function removeClient(endpoint) {
+  post('/api/clients', { action: 'remove', endpoint });
+}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

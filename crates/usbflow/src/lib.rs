@@ -7,15 +7,24 @@
 
 pub mod auth;
 pub mod client;
+pub mod client_config;
+pub mod client_daemon;
 pub mod config;
+pub mod control;
+pub mod daemon_state;
 pub mod doctor;
 pub mod export;
+pub mod node;
+pub mod node_config;
 pub mod patterns;
+pub mod ports;
 pub mod server;
 pub mod state;
 pub mod sysfs;
 pub mod system;
+pub mod uevent;
 pub mod vhci;
+pub mod web;
 
 pub use config::Config;
 

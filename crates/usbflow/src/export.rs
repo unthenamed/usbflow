@@ -31,6 +31,63 @@ pub struct BindInfo {
     pub already_bound: bool,
 }
 
+fn match_attr(sysfs: &Sysfs) -> std::path::PathBuf {
+    sysfs.usbip_host_dir().join("match_busid")
+}
+
+/// Register a busid as a port the stub driver may claim, even while the port
+/// is empty. The kernel keeps this entry until `disarm`, so a device that
+/// appears later can be claimed without waiting for a udev-triggered bind.
+pub fn arm(sysfs: &Sysfs, busid: &str) -> Result<()> {
+    if !is_safe_busid(busid) {
+        bail!("invalid busid {busid:?}");
+    }
+    system::write_sysfs(&match_attr(sysfs), &format!("add {busid}"))
+        .with_context(|| format!("cannot arm USB port {busid}"))
+}
+
+/// Remove a busid from the stub match table.
+///
+/// The kernel only clears a table entry on `del` when its status is
+/// `STUB_BUSID_OTHER`, which is set by the `rebind` attribute. An empty,
+/// pre-armed port (status `ADDED`) therefore stays armed; the port manager
+/// releases the device as soon as one appears. Never `del` a bound entry:
+/// that moves it to `REMOV` while the device is still claimed and a later
+/// unbind hits `BUG()` in `stub_disconnect()`.
+pub fn disarm(sysfs: &Sysfs, busid: &str) -> Result<()> {
+    if !is_safe_busid(busid) {
+        bail!("invalid busid {busid:?}");
+    }
+    if let Some(dev) = sysfs.find(busid)? {
+        if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
+            bail!("refusing to disarm {busid}: the device is still bound to usbip-host");
+        }
+    }
+    system::write_sysfs(&match_attr(sysfs), &format!("del {busid}"))
+        .with_context(|| format!("cannot disarm USB port {busid}"))
+}
+
+/// Busids currently listed in `usbip-host/match_busid`.
+///
+/// The kernel writes entries as `name ` (space separated, newline at the
+/// end), so split on single spaces and keep only valid busids. This rejects
+/// malformed leftovers such as `1-2\n` written by a manual `echo`.
+pub fn armed_busids(sysfs: &Sysfs) -> Vec<String> {
+    std::fs::read_to_string(match_attr(sysfs))
+        .map(|raw| {
+            raw.split(' ')
+                .filter(|entry| is_safe_busid(entry))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a busid is currently in `usbip-host/match_busid`.
+pub fn is_armed(sysfs: &Sysfs, busid: &str) -> bool {
+    armed_busids(sysfs).iter().any(|entry| entry == busid)
+}
+
 /// Bind `busid` to `usbip-host`, unbinding its current driver first.
 pub fn bind(sysfs: &Sysfs, busid: &str, allow_modprobe: bool) -> Result<BindInfo> {
     if !is_safe_busid(busid) {
@@ -163,13 +220,27 @@ pub fn unbind(
     system::write_sysfs(&unbind_path, busid)
         .with_context(|| format!("cannot unbind {busid} from usbip-host"))?;
 
+    // If the driver is still attached, the unbind did not take effect. Do not
+    // touch the match table in that case: deleting a bound entry leaves the
+    // stub driver with a device it cannot clean up.
+    if let Some(dev) = sysfs.find(busid)? {
+        if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
+            bail!("{busid} is still bound to usbip-host after unbind; match table left untouched");
+        }
+    }
+
     // Remove it from the match table, then trigger a normal reprobe.
     let match_attr = sysfs.usbip_host_dir().join("match_busid");
     let _ = system::write_sysfs(&match_attr, &format!("del {busid}"));
 
-    let rebind = sysfs.usbip_host_dir().join("rebind");
-    if system::write_sysfs(&rebind, busid).is_err() {
-        restore_with_probe(sysfs, busid);
+    // `rebind` dereferences the stub's cached `udev` pointer, which is only
+    // valid while the device is present. On a replug during the unbind the
+    // device is gone and the entry is cleared when it comes back.
+    if sysfs.find(busid)?.is_some() {
+        let rebind = sysfs.usbip_host_dir().join("rebind");
+        if system::write_sysfs(&rebind, busid).is_err() {
+            restore_with_probe(sysfs, busid);
+        }
     }
 
     wait_until(Duration::from_secs(3), || {
@@ -226,5 +297,36 @@ fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
             return false;
         }
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_match(root: &std::path::Path, contents: &str) -> Sysfs {
+        let dir = root.join("bus/usb/drivers/usbip-host");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("match_busid"), contents).unwrap();
+        Sysfs::with_root(root)
+    }
+
+    #[test]
+    fn match_table_entries_are_parsed_exactly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = fake_match(tmp.path(), "1-1 1-3 \n");
+        assert_eq!(armed_busids(&sysfs), ["1-1", "1-3"]);
+        assert!(is_armed(&sysfs, "1-3"));
+        assert!(!is_armed(&sysfs, "1-30"));
+    }
+
+    #[test]
+    fn malformed_match_entries_are_ignored() {
+        // A manual `echo` writes "add 1-2\n"; the kernel stores "1-2\n" which
+        // never matches a real busid, so it must not count as armed.
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = fake_match(tmp.path(), "1-2\n \n");
+        assert!(armed_busids(&sysfs).is_empty());
+        assert!(!is_armed(&sysfs, "1-2"));
     }
 }

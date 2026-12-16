@@ -42,6 +42,11 @@ struct Session {
     started: Instant,
 }
 
+/// Extra, dynamically evaluated export policy. The node daemon uses this to
+/// expose only the USB ports the user selected, without rewriting the static
+/// USB/IP config on every change.
+pub type DeviceFilter = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 pub struct Server {
     cfg: Config,
     sysfs: Sysfs,
@@ -50,6 +55,7 @@ pub struct Server {
     sessions: Mutex<HashMap<String, Session>>,
     /// Serializes sysfs bind/unbind/handoff operations.
     device_ops: Mutex<()>,
+    filter: Option<DeviceFilter>,
     pub stats: Stats,
     shutdown: Arc<AtomicBool>,
     next_session_id: AtomicU64,
@@ -57,6 +63,10 @@ pub struct Server {
 
 impl Server {
     pub fn new(cfg: Config) -> Result<Arc<Self>> {
+        Self::new_with_filter(cfg, None)
+    }
+
+    pub fn new_with_filter(cfg: Config, filter: Option<DeviceFilter>) -> Result<Arc<Self>> {
         cfg.validate()?;
         let sysfs = Sysfs::new();
         if !system::sysfs_available() {
@@ -84,6 +94,7 @@ impl Server {
             state: Mutex::new(state),
             sessions: Mutex::new(HashMap::new()),
             device_ops: Mutex::new(()),
+            filter,
             stats: Stats::default(),
             shutdown: Arc::new(AtomicBool::new(false)),
             next_session_id: AtomicU64::new(1),
@@ -114,6 +125,13 @@ impl Server {
             };
             if !self.cfg.allows_device(&dev.device.busid, &dev.vid_pid()) {
                 tracing::warn!(busid, "device listed in `export` is not allowed by ACL");
+                continue;
+            }
+            if !self.device_allowed(&dev.device.busid, &dev.vid_pid()) {
+                tracing::warn!(
+                    busid,
+                    "device listed in `export` is not selected for export"
+                );
                 continue;
             }
             if dev.is_exported() {
@@ -170,6 +188,13 @@ impl Server {
     /// Run the accept loop until SIGINT/SIGTERM.
     pub fn run(self: Arc<Self>) -> Result<()> {
         self.install_signal_handlers()?;
+        let shutdown = Arc::clone(&self.shutdown);
+        self.run_with_shutdown(shutdown)
+    }
+
+    /// Run the accept loop until `shutdown` is set. Used by the node daemon,
+    /// which owns signal handling and also runs control/web services.
+    pub fn run_with_shutdown(self: Arc<Self>, shutdown: Arc<AtomicBool>) -> Result<()> {
         let addr = self.cfg.listen_addr()?;
         let listener =
             TcpListener::bind(addr).with_context(|| format!("cannot listen on {addr}"))?;
@@ -182,7 +207,7 @@ impl Server {
             auto_bind = self.cfg.auto_bind,
             auto_unbind = self.cfg.auto_unbind,
             auth_required = self.cfg.auth.required,
-            "usbflowd ready"
+            "usbflow USB/IP server ready"
         );
         if !self.cfg.auth.required && !bound.ip().is_loopback() {
             tracing::warn!(
@@ -191,7 +216,7 @@ impl Server {
             );
         }
 
-        while !self.shutdown.load(Ordering::Relaxed) {
+        while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, peer)) => {
                     self.stats.connections.fetch_add(1, Ordering::Relaxed);
@@ -226,9 +251,18 @@ impl Server {
             }
         }
 
-        tracing::info!("shutting down");
+        tracing::info!("shutting down USB/IP server");
         self.shutdown_all();
         Ok(())
+    }
+
+    fn device_allowed(&self, busid: &str, vid_pid: &str) -> bool {
+        self.cfg.allows_device(busid, vid_pid)
+            && self
+                .filter
+                .as_ref()
+                .map(|filter| filter(busid, vid_pid))
+                .unwrap_or(true)
     }
 
     fn handle_connection(self: &Arc<Self>, mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
@@ -304,7 +338,7 @@ impl Server {
             if dev.device.b_device_class == 0x09 {
                 continue; // never export hubs (loops / recursion)
             }
-            if !self.cfg.allows_device(&dev.device.busid, &dev.vid_pid()) {
+            if !self.device_allowed(&dev.device.busid, &dev.vid_pid()) {
                 continue;
             }
             if dev.is_exported() {
@@ -351,8 +385,8 @@ impl Server {
             return Ok(());
         };
 
-        if !self.cfg.allows_device(&dev.device.busid, &dev.vid_pid()) {
-            tracing::warn!(%peer, busid, "import denied by ACL");
+        if !self.device_allowed(&dev.device.busid, &dev.vid_pid()) {
+            tracing::warn!(%peer, busid, "import denied by ACL/selection");
             usbip_proto::send_import_error(stream, ST_NODEV)?;
             stream.flush().ok();
             return Ok(());
@@ -428,7 +462,11 @@ impl Server {
 
         // Kernel handoff. The kernel takes its own reference to the socket;
         // userspace keeps writing the import reply on the same socket, exactly
-        // like the reference usbipd.
+        // like the reference usbipd. Clear userspace socket timeouts first:
+        // SO_RCVTIMEO would otherwise leak into the kernel data plane and
+        // disconnect an idle USB/IP session.
+        stream.set_read_timeout(None).ok();
+        stream.set_write_timeout(None).ok();
         let sockfd = stream_fd(stream);
         let sockfd_attr = self.sysfs.device_dir(&busid).join("usbip_sockfd");
         if let Err(err) = system::write_sysfs(&sockfd_attr, &sockfd.to_string()) {

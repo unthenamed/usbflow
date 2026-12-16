@@ -24,23 +24,35 @@ clippy:
 
 install: build
 	install -d "$(BINDIR)"
-	install -m 0755 target/release/usbflow target/release/usbflowd "$(BINDIR)/"
+	install -m 0755 target/release/usbflow target/release/usbflowd \
+		target/release/usbflow-node target/release/usbflow-client "$(BINDIR)/"
 	install -d "$(UNITDIR)"
-	install -m 0644 deploy/usbflowd.service "$(UNITDIR)/usbflowd.service"
+	install -m 0644 deploy/usbflowd.service deploy/usbflow-node.service \
+		deploy/usbflow-client.service "$(UNITDIR)/"
 	install -d -m 0755 "$(CONFDIR)"
 	if [ ! -e "$(CONFDIR)/usbflowd.toml" ]; then \
 		install -m 0640 deploy/usbflowd.toml.example "$(CONFDIR)/usbflowd.toml"; \
 	fi
+	if [ ! -e "$(CONFDIR)/node.toml" ]; then \
+		install -m 0640 deploy/node.toml.example "$(CONFDIR)/node.toml"; \
+	fi
+	if [ ! -e "$(CONFDIR)/client.toml" ]; then \
+		install -m 0640 deploy/client.toml.example "$(CONFDIR)/client.toml"; \
+	fi
 	@echo
 	@echo "Installed. Next:"
-	@echo "  1. edit $(CONFDIR)/usbflowd.toml"
+	@echo "  1. edit $(CONFDIR)/node.toml and/or $(CONFDIR)/client.toml"
 	@echo "  2. openssl rand -hex 32 | sudo tee $(CONFDIR)/token >/dev/null"
 	@echo "  3. chmod 600 $(CONFDIR)/token"
-	@echo "  4. systemctl daemon-reload && systemctl enable --now usbflowd"
+	@echo "  4. systemctl daemon-reload"
+	@echo "  5. on the exporter: systemctl enable --now usbflow-node"
+	@echo "     on the consumer: systemctl enable --now usbflow-client"
 
 uninstall:
-	rm -f "$(BINDIR)/usbflow" "$(BINDIR)/usbflowd"
-	rm -f "$(UNITDIR)/usbflowd.service"
+	rm -f "$(BINDIR)/usbflow" "$(BINDIR)/usbflowd" \
+		"$(BINDIR)/usbflow-node" "$(BINDIR)/usbflow-client"
+	rm -f "$(UNITDIR)/usbflowd.service" "$(UNITDIR)/usbflow-node.service" \
+		"$(UNITDIR)/usbflow-client.service"
 	@echo "Config kept in $(CONFDIR) (remove manually if desired)."
 
 clean:

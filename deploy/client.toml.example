@@ -1,0 +1,36 @@
+# usbflow-client configuration
+#
+# A client accepts control connections from nodes, shows them in its
+# dashboard and attaches the enabled ports to vhci-hcd.
+
+# Control listener. Put this on the WireGuard/Tailscale address and firewall
+# it to the node addresses.
+listen = "10.8.0.2:3241"
+
+# Dashboard. Default localhost; use an SSH tunnel or bind it to the VPN.
+web_listen = "127.0.0.1:8081"
+
+# Accept any node that presents the shared token. You can still reject a node
+# in the dashboard, and the choice is persisted.
+auto_approve = true
+
+# Attach enabled ports automatically.
+auto_attach = true
+
+# Keep a node's devices when its control channel drops briefly.
+offline_grace_secs = 3
+
+# Delay between failed attach attempts (device absent, busy, node rebooting).
+retry_ms = 500
+
+handshake_timeout_secs = 10
+state_file = "/var/lib/usbflow/client.json"
+modprobe = true
+
+# error | warn | info | debug | trace
+log_level = "info"
+
+[auth]
+required = true
+token_file = "/etc/usbflow/token"
+# token = "change-me-to-a-long-random-value"

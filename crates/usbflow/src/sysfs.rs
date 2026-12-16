@@ -57,6 +57,16 @@ pub struct InterfaceView {
     pub protocol: u8,
 }
 
+/// A physical USB port exposed by a root hub. Empty ports matter for the node
+/// UI: the user can arm a port before plugging anything into it.
+#[derive(Debug, Clone, Serialize)]
+pub struct PhysicalPort {
+    pub busid: String,
+    pub label: String,
+    pub root_hub: u32,
+    pub occupied: bool,
+}
+
 impl LocalDevice {
     pub fn is_exported(&self) -> bool {
         self.driver.as_deref() == Some(USBIP_HOST_DRIVER)
@@ -69,6 +79,12 @@ impl LocalDevice {
 
     pub fn vid_pid(&self) -> String {
         self.device.vid_pid()
+    }
+
+    /// Devices on a virtual host controller must never be re-exported; that
+    /// would create a forwarding loop.
+    pub fn is_virtual(&self) -> bool {
+        self.syspath.to_string_lossy().contains("vhci_hcd")
     }
 
     pub fn status_name(&self) -> &'static str {
@@ -173,6 +189,60 @@ impl Sysfs {
             }
         }
         out.sort_by(|a, b| natural_busid_cmp(&a.device.busid, &b.device.busid));
+        Ok(out)
+    }
+
+    /// Enumerate root-hub ports, including empty ones, so a port can be armed
+    /// before a device is plugged in.
+    pub fn physical_ports(&self) -> Result<Vec<PhysicalPort>> {
+        let dir = self.usb_devices_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) => return Err(err).with_context(|| format!("cannot read {}", dir.display())),
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(bus) = name.strip_prefix("usb") else {
+                continue;
+            };
+            let Ok(busnum) = bus.parse::<u32>() else {
+                continue;
+            };
+            let syspath = match fs::canonicalize(entry.path()) {
+                Ok(path) => path,
+                Err(_) => continue,
+            };
+            if syspath.to_string_lossy().contains("vhci_hcd") {
+                continue;
+            }
+            let iface = entry.path().join(format!("{busnum}-0:1.0"));
+            let Ok(ports) = fs::read_dir(&iface) else {
+                continue;
+            };
+            for port in ports.flatten() {
+                let port_name = port.file_name().to_string_lossy().into_owned();
+                let Some(suffix) = port_name.strip_prefix(&format!("usb{busnum}-port")) else {
+                    continue;
+                };
+                if suffix.is_empty() {
+                    continue;
+                }
+                let busid = format!("{busnum}-{suffix}");
+                if !is_safe_busid(&busid) {
+                    continue;
+                }
+                let occupied = port.path().join("device").exists();
+                out.push(PhysicalPort {
+                    label: format!("USB port {busid}"),
+                    busid,
+                    root_hub: busnum,
+                    occupied,
+                });
+            }
+        }
+        out.sort_by(|a, b| natural_busid_cmp(&a.busid, &b.busid));
+        out.dedup_by(|a, b| a.busid == b.busid);
         Ok(out)
     }
 

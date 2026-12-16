@@ -19,6 +19,90 @@ Arah sebaliknya juga sama: jalankan `usbflowd` di VPS, lalu `usbflow attach` dar
 
 ---
 
+## Dua mode pemakaian
+
+usbflow punya dua lapisan yang bisa dipakai terpisah atau bersamaan:
+
+| Mode | Binary | Model |
+|---|---|---|
+| **CLI klasik (v1)** | `usbflowd` + `usbflow` | Satu server mengekspor device; client memilih dan meng-attach manual. |
+| **Node/client (v2)** | `usbflow-node` + `usbflow-client` | Node mengekspor **port fisik** dan mendaftar ke client; client menyetujui node lalu meng-attach port secara otomatis. |
+
+Mode v2 adalah yang ditujukan untuk "colok apa saja, langsung muncul di VPS". Mode v1 tetap tersedia untuk kontrol manual.
+
+### Node = port fisik, bukan device
+
+Node memilih **busid port** (mis. `1-2`), bukan device tertentu:
+
+- Port tetap di-*arm* di `usbip-host/match_busid` walaupun kosong.
+- Saat device muncul, kernel langsung mengklaimnya tanpa menunggu udev/userspace.
+- Saat device dicabut, berganti mode, atau di-replug, port tetap menjadi milik usbflow dan device baru langsung diekspor ulang.
+- Driver asli hanya dipulihkan ketika port dinonaktifkan dari dashboard atau node dimatikan.
+
+Ini yang membuat device dengan mode singkat (DFU/bootloader, serial↔storage) tetap tertangkap. Batas fisiknya tetap ada: mode yang hidup lebih pendek dari waktu enumerasi USB tidak bisa dijamin.
+
+### Client = banyak node, attach otomatis
+
+Client:
+
+- Menerima koneksi kontrol dari banyak node (node mendial keluar, jadi NAT-friendly).
+- Menyimpan daftar node yang disetujui dan port yang diaktifkan di `/var/lib/usbflow/client.json`.
+- Meng-attach port yang aktif ke `vhci-hcd`, dan **melepas + attach ulang** ketika node melaporkan device baru (devnum/deskriptor berubah).
+- Mendeteksi vhci yang mati (mis. node restart) dan attach ulang otomatis.
+- Memberi jeda `offline_grace_secs` sebelum melepas device saat koneksi kontrol putus sebentar.
+
+### Cepat mulai
+
+Di mesin yang punya USB (node):
+
+```bash
+sudo install -d -m0750 /etc/usbflow
+sudo cp deploy/node.toml.example /etc/usbflow/node.toml
+sudo editor /etc/usbflow/node.toml        # isi node_id, usbip_listen, clients
+openssl rand -hex 32 | sudo tee /etc/usbflow/token >/dev/null
+sudo chmod 600 /etc/usbflow/token
+sudo usbflow-node run -c /etc/usbflow/node.toml
+```
+
+Buka dashboard node lewat SSH tunnel:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 rumah
+# lalu buka http://127.0.0.1:8080
+```
+
+Centang port yang ingin dijadikan node dan tambahkan endpoint client (`10.8.0.2:3241`).
+
+Di VPS/client:
+
+```bash
+sudo cp deploy/client.toml.example /etc/usbflow/client.toml
+sudo editor /etc/usbflow/client.toml      # listen di IP WireGuard
+sudo cp /path/ke/token /etc/usbflow/token # token yang sama
+sudo chmod 600 /etc/usbflow/token
+sudo usbflow-client run -c /etc/usbflow/client.toml
+```
+
+Buka `http://127.0.0.1:8081` (SSH tunnel) untuk menyetujui node dan memilih port. Dengan `auto_approve = true` node bertoken valid langsung disetujui.
+
+```bash
+sudo usbflow-node ports            # daftar port + status
+sudo usbflow-client status         # port vhci lokal
+sudo usbflow-client status --json
+```
+
+### Perilaku yang perlu diketahui
+
+- Node **tidak** melepas device saat client putus. Port tetap diekspor agar mode berikutnya bisa langsung diambil. Ini disengaja.
+- Menonaktifkan port di dashboard node adalah satu-satunya jalur yang melepas `usbip-host` dan mengembalikan driver asli.
+- Port kosong yang dinonaktifkan masih tercatat di `match_busid` (batasan kernel). Begitu device muncul di port itu, node langsung melepasnya dan mengembalikan driver lokal; client tidak pernah melihatnya.
+- Node menganggap dirinya pemilik `usbip-host` di mesin itu; jangan jalankan `usbip bind` manual untuk port yang sama saat node aktif.
+- Satu port fisik = satu client pada satu waktu (batasan USB).
+- Client boleh memakai banyak node sekaligus; setiap port mendapat vhci port sendiri.
+- Kontrol dan USB/IP memakai token yang sama; tetap jalankan di WireGuard/Tailscale karena data USB tidak dienkripsi userspace.
+
+---
+
 ## Jawaban singkat: bisa?
 
 **Bisa, dan proyek ini sudah jalan end-to-end.** Diuji di Linux 7.0 (aarch64, QEMU) dengan device USB nyata: export `1-1` → attach di mesin yang sama lewat vhci → device muncul sebagai `3-1`, driver `usbhid` aktif, `/dev/input/event*` terbentuk, lalu detach → device asli kembali ke driver semula.
@@ -43,6 +127,11 @@ Rust menangani semuanya yang bisa dan layak ditangani di userspace: protokol USB
 - **USB/IP v1.1.1** — `OP_REQ_DEVLIST`, `OP_REP_DEVLIST`, `OP_REQ_IMPORT`, `OP_REP_IMPORT`, big-endian, struct wire-compatible dengan `usbip` Linux.
 - **Server daemon** (`usbflowd`) dengan listener TCP, thread per koneksi, graceful shutdown.
 - **Client CLI** (`usbflow`): `list`, `attach`, `detach`, `status`, `local`, `bind`, `unbind`, `doctor`.
+- **Node daemon** (`usbflow-node`): ekspor per port fisik, pre-arm `match_busid`, auto-klaim saat device muncul, dashboard web, multi-client.
+- **Client daemon** (`usbflow-client`): kontrol listener, persetujuan node, multi-node, auto attach/reattach ke vhci, dashboard web.
+- **Protokol kontrol node↔client**: newline-delimited JSON di atas TCP, token yang sama dengan USB/IP, push state sehingga reattach tidak menunggu polling.
+- **Uevent netlink + polling fallback** untuk mendeteksi device baru secepat kernel memberi tahu.
+- **Deteksi vhci mati** dan attach ulang otomatis setelah node restart atau sesi USB/IP putus.
 - **ACL** wildcard untuk busid dan `vid:pid` (contoh `1-*`, `046d:*`, `*`), plus deny list.
 - **Token auth opsional** sebelum handshake USB/IP, perbandingan constant-time. Client mendukung `--token`, `--token-file`, dan env `USBFLOW_TOKEN`.
 - **Auto-bind on import** dan **auto-unbind on disconnect** (dapat dimatikan).
@@ -55,13 +144,14 @@ Rust menangani semuanya yang bisa dan layak ditangani di userspace: protokol USB
 - **JSON output** untuk `list`, `local`, `status`.
 - **`doctor` / `check`** dengan hint actionable (modul, root, token permission, port).
 - **systemd unit** dan contoh konfigurasi.
-- **33 test** (unit + integrasi TCP) — protokol, ACL, auth, parsing sysfs/vhci, client/server handshake.
+- **40 test** (unit + integrasi TCP) — protokol, ACL, auth, parsing sysfs/vhci, kontrol node/client, client/server handshake.
 
 ### Roadmap (belum ada)
 
-- Web UI / dashboard dan metrik Prometheus.
-- Hotplug watcher (saat ini `export = [...]` dibaca saat start; device baru tetap terlihat di `list` dan bisa di-import bila `auto_bind = true`).
-- Statistik bandwidth/latency per device.
+- Metrik Prometheus dan grafik bandwidth/latency per port.
+- Adopsi sesi kernel lama setelah daemon crash (saat ini restart akan meminta client attach ulang).
+- Kontrol daya port (power cycle) dari dashboard.
+- Lease/mutex antar-client yang lebih eksplisit untuk satu port.
 - Data plane userspace (usbfs) untuk sistem tanpa modul USB/IP.
 - Dukungan penuh SuperSpeed+ di `vhci` (saat ini di-attach sebagai SuperSpeed).
 - Lease/mutex multi-client (saat ini satu device = satu client, sesuai perilaku USB).
@@ -109,8 +199,10 @@ cargo test --workspace
 
 Binary:
 
-- `target/release/usbflowd` — server
-- `target/release/usbflow` — client/manager
+- `target/release/usbflowd` — server USB/IP klasik
+- `target/release/usbflow` — CLI client/manager
+- `target/release/usbflow-node` — node daemon (port exporter)
+- `target/release/usbflow-client` — client daemon (port consumer)
 
 Install:
 
@@ -121,7 +213,8 @@ sudo make install          # ke /usr/local/bin + systemd unit + config contoh
 atau manual:
 
 ```bash
-sudo install -m 0755 target/release/usbflowd target/release/usbflow /usr/local/bin/
+sudo install -m 0755 target/release/usbflowd target/release/usbflow \
+  target/release/usbflow-node target/release/usbflow-client /usr/local/bin/
 ```
 
 ---

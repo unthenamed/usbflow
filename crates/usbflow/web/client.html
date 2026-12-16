@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>usbflow client</title>
+<style>
+  :root {
+    --bg:#0d1117; --panel:#161b22; --line:#30363d; --text:#e6edf3;
+    --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922;
+    --bad:#f85149; --armed:#1f6feb;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  header { padding:20px 24px; border-bottom:1px solid var(--line);
+           display:flex; flex-wrap:wrap; gap:12px; align-items:center;
+           justify-content:space-between; }
+  h1 { font-size:18px; margin:0; letter-spacing:.5px; }
+  .sub { color:var(--muted); font-size:12px; }
+  main { padding:24px; max-width:1280px; margin:0 auto; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr));
+           gap:12px; margin-bottom:22px; }
+  .card { background:var(--panel); border:1px solid var(--line);
+          border-radius:8px; padding:14px 16px; }
+  .card .label { color:var(--muted); font-size:11px; text-transform:uppercase;
+                 letter-spacing:.8px; }
+  .card .value { font-size:16px; margin-top:4px; word-break:break-all; }
+  .node { background:var(--panel); border:1px solid var(--line);
+          border-radius:10px; margin-bottom:18px; overflow:hidden; }
+  .node-head { padding:14px 16px; border-bottom:1px solid var(--line);
+               display:flex; flex-wrap:wrap; gap:10px; align-items:center;
+               justify-content:space-between; }
+  .node-title { display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; }
+  .node-title strong { font-size:15px; }
+  .node-body { padding:0; }
+  table { width:100%; border-collapse:collapse; }
+  th,td { text-align:left; padding:9px 12px; border-bottom:1px solid var(--line);
+          vertical-align:top; }
+  tr:last-child td { border-bottom:0; }
+  th { font-size:11px; color:var(--muted); text-transform:uppercase;
+       letter-spacing:.7px; font-weight:600; background:#0f141b; }
+  .mono { font-variant-numeric:tabular-nums; }
+  .badge { display:inline-block; padding:1px 7px; border-radius:999px;
+           font-size:11px; border:1px solid var(--line); color:var(--muted); }
+  .badge.ok { color:var(--ok); border-color:#238636; }
+  .badge.warn { color:var(--warn); border-color:#9e6a03; }
+  .badge.bad { color:var(--bad); border-color:#da3633; }
+  .badge.armed { color:#79c0ff; border-color:var(--armed); }
+  .muted { color:var(--muted); }
+  .err { color:var(--bad); font-size:12px; }
+  button { background:#21262d; color:var(--text); border:1px solid var(--line);
+           border-radius:6px; padding:6px 11px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--accent); color:var(--accent); }
+  button.danger:hover { border-color:var(--bad); color:var(--bad); }
+  button.primary { background:#1f6feb; border-color:#1f6feb; }
+  button.primary:hover { background:#388bfd; color:#fff; }
+  input[type=checkbox] { width:16px; height:16px; accent-color:var(--accent); }
+  .empty { color:var(--muted); padding:22px; text-align:center;
+           border:1px dashed var(--line); border-radius:8px; }
+  .hint { color:var(--muted); font-size:12px; margin-top:10px; }
+  .actions { display:flex; gap:8px; flex-wrap:wrap; }
+  .switch { display:flex; gap:8px; align-items:center; color:var(--muted);
+            font-size:12px; }
+  @media (max-width:800px) {
+    main { padding:14px; }
+    th:nth-child(4), td:nth-child(4), th:nth-child(5), td:nth-child(5) { display:none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>usbflow <span class="sub">client</span></h1>
+  <div class="switch">
+    <label><input type="checkbox" id="auto-approve" onchange="toggleAuto(this.checked)">
+      auto-approve node bertoken valid</label>
+    <button onclick="refresh()">Segarkan</button>
+  </div>
+</header>
+<main>
+  <div class="cards">
+    <div class="card"><div class="label">Node terhubung</div><div class="value" id="node-count">0</div></div>
+    <div class="card"><div class="label">Device ter-attach</div><div class="value" id="attach-count">0</div></div>
+    <div class="card"><div class="label">Node menunggu</div><div class="value" id="pending-count">0</div></div>
+  </div>
+
+  <div id="nodes"></div>
+  <p class="hint">Node yang punya token valid akan muncul di sini. Setujui node untuk
+    mengizinkannya, lalu aktifkan port yang ingin dipakai. Port yang sedang berganti
+    mode akan di-detach dan di-attach ulang otomatis.</p>
+</main>
+
+<script>
+let state = null;
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
+  '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+}[c]));
+
+function badge(text, cls) {
+  return `<span class="badge ${cls || ''}">${esc(text)}</span>`;
+}
+
+function nodeStatus(n) {
+  if (n.status === 'approved') return badge(n.connected ? 'approved' : 'offline', n.connected ? 'ok' : '');
+  if (n.status === 'pending') return badge('menunggu persetujuan', 'warn');
+  if (n.status === 'rejected') return badge('ditolak', 'bad');
+  return badge('offline', '');
+}
+
+function portState(p) {
+  const out = [];
+  if (p.enabled) out.push(badge('node: armed', 'armed'));
+  if (p.present) out.push(badge('terpasang', 'ok'));
+  else out.push(badge('kosong', ''));
+  if (p.exported) out.push(badge('exported', 'ok'));
+  if (p.in_use) out.push(badge('dipakai', 'warn'));
+  if (p.is_hub) out.push(badge('hub', 'warn'));
+  if (p.error) out.push(badge('error', 'bad'));
+  return out.join(' ');
+}
+
+function attachmentCell(p) {
+  const a = p.attachment;
+  if (!a) return '<span class="muted">—</span>';
+  const cls = a.status === 'attached' ? 'ok' : a.status === 'error' ? 'bad' : 'warn';
+  return `${badge('vhci ' + a.vhci_port, cls)}
+    <div class="muted">${esc(a.status || '')}${a.error ? ' · ' + esc(a.error) : ''}</div>`;
+}
+
+function renderNode(n) {
+  const canUse = n.status === 'approved' && n.enabled;
+  const rows = n.ports.map((p) => {
+    const d = p.device;
+    const name = d ? (d.product || '(tanpa nama)') : '<span class="muted">kosong</span>';
+    const meta = d ? `${esc(d.vid_pid)} · ${esc(d.speed)} · ${esc(d.interfaces)} iface` : '—';
+    return `<tr>
+      <td><input type="checkbox" ${p.client_enabled ? 'checked' : ''} ${canUse ? '' : 'disabled'}
+           onchange="togglePort('${esc(n.node_id)}','${esc(p.busid)}',this.checked)"></td>
+      <td class="mono">${esc(p.busid)}</td>
+      <td>${name}<div class="muted">${meta}</div>
+          ${p.error ? `<div class="err">${esc(p.error)}</div>` : ''}</td>
+      <td>${portState(p)}</td>
+      <td>${attachmentCell(p)}</td>
+    </tr>`;
+  }).join('');
+
+  const pendingButtons = n.status === 'pending'
+    ? `<button class="primary" onclick="nodeAction('${esc(n.node_id)}','approve')">Setujui</button>
+       <button class="danger" onclick="nodeAction('${esc(n.node_id)}','reject')">Tolak</button>`
+    : `<button onclick="nodeAction('${esc(n.node_id)}','${n.enabled ? 'disable' : 'enable'}')">
+         ${n.enabled ? 'Nonaktifkan node' : 'Aktifkan node'}</button>
+       <button class="danger" onclick="nodeAction('${esc(n.node_id)}','detach')">Detach semua</button>`;
+
+  return `<div class="node">
+    <div class="node-head">
+      <div class="node-title">
+        <strong>${esc(n.name)}</strong>
+        <span class="muted">${esc(n.node_id)}</span>
+        ${nodeStatus(n)}
+        <span class="muted">${n.connected ? esc(n.peer) : 'terakhir ' + n.last_seen_secs + 's lalu'}</span>
+      </div>
+      <div class="actions">${pendingButtons}</div>
+    </div>
+    <div class="node-body">
+      ${n.ports.length ? `<table>
+        <thead><tr><th style="width:38px">Pakai</th><th style="width:90px">Busid</th>
+        <th>Device</th><th style="width:260px">Status node</th><th style="width:170px">VHCI</th></tr></thead>
+        <tbody>${rows}</tbody></table>`
+        : '<div class="empty">Node belum mengaktifkan port.</div>'}
+    </div>
+  </div>`;
+}
+
+function render() {
+  if (!state) return;
+  $('auto-approve').checked = !!state.auto_approve;
+  $('node-count').textContent = state.nodes.filter((n) => n.connected).length;
+  $('attach-count').textContent = state.nodes.reduce(
+    (sum, n) => sum + n.ports.filter((p) => p.attachment).length, 0);
+  $('pending-count').textContent = state.nodes.filter((n) => n.status === 'pending').length;
+  if (!state.nodes.length) {
+    $('nodes').innerHTML = '<div class="empty">Belum ada node yang mendaftar. Jalankan usbflow-node dan arahkan ke client ini.</div>';
+  } else {
+    $('nodes').innerHTML = state.nodes.map(renderNode).join('');
+  }
+}
+
+async function refresh() {
+  try {
+    const res = await fetch('/api/state', { cache: 'no-store' });
+    if (!res.ok) throw new Error(await res.text());
+    state = await res.json();
+    render();
+  } catch (err) {
+    $('nodes').innerHTML = `<div class="empty">Gagal memuat: ${esc(err.message)}</div>`;
+  }
+}
+
+async function post(path, body) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) alert('Gagal: ' + await res.text());
+  await refresh();
+}
+
+function nodeAction(node_id, action) {
+  post('/api/nodes', { node_id, action });
+}
+function togglePort(node_id, busid, enabled) {
+  post('/api/ports', { node_id, busid, enabled });
+}
+function toggleAuto(enabled) {
+  post('/api/settings', { auto_approve: enabled });
+}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

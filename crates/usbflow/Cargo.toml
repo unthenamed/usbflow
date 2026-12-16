@@ -18,6 +18,14 @@ path = "src/bin/usbflow.rs"
 name = "usbflowd"
 path = "src/bin/usbflowd.rs"
 
+[[bin]]
+name = "usbflow-node"
+path = "src/bin/usbflow-node.rs"
+
+[[bin]]
+name = "usbflow-client"
+path = "src/bin/usbflow-client.rs"
+
 [dependencies]
 usbip-proto = { path = "../usbip-proto" }
 anyhow = "1"
@@ -28,6 +36,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 signal-hook = "0.3"
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

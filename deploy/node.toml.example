@@ -1,0 +1,44 @@
+# usbflow-node configuration
+#
+# A node owns physical USB ports. Select ports in the local dashboard
+# (http://127.0.0.1:8080 by default); the selection is persisted in
+# state_file and restored on boot.
+#
+# Keep the USB/IP listener and the dashboard on WireGuard/Tailscale. USB/IP
+# data is unencrypted after the handoff; see README "Keamanan".
+
+# Stable identity shown on clients. Defaults to the hostname.
+node_id = "laptop-rumah"
+name = "Laptop Rumah"
+
+# USB/IP listener used by clients for the data plane.
+usbip_listen = "10.8.0.1:3240"
+
+# Address clients should connect to for USB/IP. Empty means "use the source
+# IP of the control connection". A bare host uses usbip_listen's port;
+# a full host:port overrides both.
+# advertise = "10.8.0.1:3240"
+
+# Client control endpoints. The node dials out, so it works behind NAT.
+clients = ["10.8.0.2:3241"]
+
+# Local dashboard. Keep it on localhost and use an SSH tunnel if needed.
+web_listen = "127.0.0.1:8080"
+
+# Selected ports and client list. With systemd, /var/lib/usbflow exists.
+state_file = "/var/lib/usbflow/node.json"
+
+modprobe = true
+handshake_timeout_secs = 10
+max_sessions = 16
+session_poll_secs = 2
+
+# error | warn | info | debug | trace
+log_level = "info"
+
+[auth]
+# A node always authenticates: it protects both USB/IP and the control
+# channel. Use the same token on the client.
+required = true
+token_file = "/etc/usbflow/token"
+# token = "change-me-to-a-long-random-value"
