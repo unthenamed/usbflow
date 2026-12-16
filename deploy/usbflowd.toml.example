@@ -1,0 +1,51 @@
+# usbflowd configuration
+#
+# Keep the listener on a private VPN interface. USB/IP itself is unencrypted;
+# see README "Keamanan".
+
+# IP:port. 0.0.0.0:3240 listens everywhere — only do that behind a firewall.
+listen = "10.8.0.1:3240"
+
+# Devices that may be exported. Matched against busid and vid:pid.
+# Examples: "1-2", "1-*", "046d:*", "*".
+# Empty is rejected: usbflow never exports everything by accident.
+allow = ["1-2", "046d:*"]
+
+# Optional deny list; deny always wins over allow.
+deny = []
+
+# Bind these busids to usbip-host when the daemon starts.
+# Leave empty to bind on demand (`auto_bind`) or manually (`usbflow bind`).
+export = []
+
+# Bind allowed devices automatically when a client imports them.
+# The device stops working locally while exported. This is normal USB
+# behaviour: one device has exactly one host at a time.
+auto_bind = true
+
+# Release the device and restore its normal driver when the client disconnects.
+auto_unbind = true
+
+# Run modprobe when usbip-host (server) / vhci-hcd (client) is missing.
+modprobe = true
+
+handshake_timeout_secs = 10
+session_poll_secs = 2
+max_sessions = 16
+
+state_file = "/run/usbflow/state.json"
+
+# error | warn | info | debug | trace
+log_level = "info"
+
+[auth]
+# Require the USBFLOW/1 token preamble before the USB/IP handshake.
+required = true
+
+# Prefer a token file with mode 0600:
+#   openssl rand -hex 32 | sudo tee /etc/usbflow/token >/dev/null
+token_file = "/etc/usbflow/token"
+
+# Alternatively, inline token (not recommended; config file then contains
+# the secret). Use only one of token / token_file.
+# token = "change-me-to-a-long-random-value"

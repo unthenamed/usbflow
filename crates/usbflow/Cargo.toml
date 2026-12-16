@@ -1,0 +1,33 @@
+[package]
+name = "usbflow"
+description = "Realtime USB forwarding between Linux hosts (USB/IP server + client manager)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "usbflow"
+path = "src/lib.rs"
+
+[[bin]]
+name = "usbflow"
+path = "src/bin/usbflow.rs"
+
+[[bin]]
+name = "usbflowd"
+path = "src/bin/usbflowd.rs"
+
+[dependencies]
+usbip-proto = { path = "../usbip-proto" }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+signal-hook = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

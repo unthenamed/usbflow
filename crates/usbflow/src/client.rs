@@ -1,0 +1,316 @@
+//! USB/IP client: remote list/import plus local vhci attach.
+
+use std::io::{self, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use usbip_proto::{
+    self, check_status, ExportableDevice, UsbDevice, OP_REP_DEVLIST, OP_REP_IMPORT, OP_REQ_DEVLIST,
+    OP_REQ_IMPORT, ST_DEV_BUSY, ST_DEV_ERR, ST_NODEV, ST_OK,
+};
+
+use crate::auth;
+use crate::vhci::{Vhci, VhciPort};
+use usbip_proto::USB_SPEED_SUPER;
+use usbip_proto::USB_SPEED_SUPER_PLUS;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Endpoint {
+    pub fn parse(input: &str) -> Result<Self> {
+        let input = input.trim();
+        if input.is_empty() {
+            bail!("empty host");
+        }
+        // [::1]:3240
+        if let Some(rest) = input.strip_prefix('[') {
+            let (host, tail) = rest
+                .split_once(']')
+                .with_context(|| format!("invalid IPv6 endpoint {input:?}"))?;
+            let port = match tail.strip_prefix(':') {
+                Some(p) => p
+                    .parse()
+                    .with_context(|| format!("invalid port in {input:?}"))?,
+                None if tail.is_empty() => crate::config::DEFAULT_PORT,
+                _ => bail!("invalid endpoint {input:?}"),
+            };
+            return Ok(Self {
+                host: host.to_string(),
+                port,
+            });
+        }
+        let colon_count = input.matches(':').count();
+        if colon_count == 1 {
+            let (host, port) = input.rsplit_once(':').unwrap();
+            if host.is_empty() {
+                bail!("invalid endpoint {input:?}");
+            }
+            return Ok(Self {
+                host: host.to_string(),
+                port: port
+                    .parse()
+                    .with_context(|| format!("invalid port in {input:?}"))?,
+            });
+        }
+        // Bare hostname, bare IPv4, or bare IPv6 (no port).
+        Ok(Self {
+            host: input.to_string(),
+            port: crate::config::DEFAULT_PORT,
+        })
+    }
+
+    pub fn display(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    fn connect(&self, timeout: Duration) -> Result<TcpStream> {
+        let addrs: Vec<_> = (self.host.as_str(), self.port)
+            .to_socket_addrs()
+            .with_context(|| format!("cannot resolve {}", self.display()))?
+            .collect();
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(stream) => {
+                    stream.set_nodelay(true).ok();
+                    stream.set_read_timeout(Some(timeout)).ok();
+                    stream.set_write_timeout(Some(timeout)).ok();
+                    return Ok(stream);
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        match last_err {
+            Some(err) => Err(err).with_context(|| format!("cannot connect to {}", self.display())),
+            None => bail!("cannot resolve {}", self.display()),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ImportedDevice {
+    pub device: UsbDevice,
+    pub stream: TcpStream,
+}
+
+pub fn connect(endpoint: &Endpoint, token: Option<&str>, timeout: Duration) -> Result<TcpStream> {
+    let mut stream = endpoint.connect(timeout)?;
+    if let Some(token) = token {
+        auth::client_authenticate(&mut stream, token)?;
+    }
+    Ok(stream)
+}
+
+pub fn list(
+    endpoint: &Endpoint,
+    token: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<ExportableDevice>> {
+    let mut stream = connect(endpoint, token, timeout)?;
+    usbip_proto::send_op(&mut stream, OP_REQ_DEVLIST, 0)?;
+    stream.flush().ok();
+
+    let header = usbip_proto::recv_op(&mut stream).context("reading devlist reply")?;
+    if header.code != OP_REP_DEVLIST {
+        bail!("unexpected reply code {:#06x}", header.code);
+    }
+    check_status(header).with_context(|| {
+        format!(
+            "server {} refused the device list{}",
+            endpoint.display(),
+            if token.is_none() {
+                " (does it require a token?)"
+            } else {
+                ""
+            }
+        )
+    })?;
+    usbip_proto::recv_devlist(&mut stream).context("reading device list")
+}
+
+pub fn import(
+    endpoint: &Endpoint,
+    busid: &str,
+    token: Option<&str>,
+    timeout: Duration,
+) -> Result<ImportedDevice> {
+    let mut stream = connect(endpoint, token, timeout)?;
+    usbip_proto::send_op(&mut stream, OP_REQ_IMPORT, 0)?;
+    usbip_proto::send_busid(&mut stream, busid)?;
+    stream.flush().ok();
+
+    let header = usbip_proto::recv_op(&mut stream).context("reading import reply")?;
+    if header.code != OP_REP_IMPORT {
+        bail!("unexpected reply code {:#06x}", header.code);
+    }
+    if header.status != ST_OK {
+        let hint = match header.status {
+            ST_NODEV => "device is not exported on the server",
+            ST_DEV_BUSY => "device is already in use by another client",
+            ST_DEV_ERR => "server could not access the device",
+            _ => "server refused the import",
+        };
+        bail!(
+            "cannot import {busid}: {} (status {}) — {hint}",
+            usbip_proto::status_name(header.status),
+            header.status
+        );
+    }
+
+    let device = usbip_proto::recv_import_reply(&mut stream).context("reading device info")?;
+    if device.busid != busid {
+        bail!(
+            "server returned busid {:?}, expected {:?}",
+            device.busid,
+            busid
+        );
+    }
+    Ok(ImportedDevice { device, stream })
+}
+
+#[derive(Debug)]
+pub struct AttachResult {
+    pub device: UsbDevice,
+    pub port: VhciPort,
+}
+
+/// Import a remote device and attach it to the local vhci-hcd.
+///
+/// On success the TCP socket is owned by the kernel; the userspace stream is
+/// closed by this function (the kernel keeps its own reference).
+pub fn attach(
+    endpoint: &Endpoint,
+    busid: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    requested_port: Option<u32>,
+    sys_root: &Path,
+    allow_modprobe: bool,
+) -> Result<AttachResult> {
+    use std::os::fd::AsRawFd;
+
+    let imported = import(endpoint, busid, token, timeout)?;
+    let vhci = Vhci::ensure(sys_root, allow_modprobe)?;
+
+    let want_super = matches!(
+        imported.device.speed,
+        USB_SPEED_SUPER | USB_SPEED_SUPER_PLUS
+    );
+    let port = match requested_port {
+        Some(port) => {
+            let found = vhci
+                .ports()?
+                .into_iter()
+                .find(|p| p.port == port)
+                .with_context(|| format!("vhci port {port} does not exist"))?;
+            if !found.is_free() {
+                bail!("vhci port {port} is not free ({})", found.status_name());
+            }
+            if (found.hub == "ss") != want_super {
+                bail!(
+                    "vhci port {port} is on the {} hub, but {} is {}",
+                    found.hub,
+                    imported.device.busid,
+                    imported.device.speed_name()
+                );
+            }
+            found
+        }
+        None => vhci.free_port(imported.device.speed)?.with_context(|| {
+            format!(
+                "no free vhci port for {} (detach an existing device first)",
+                imported.device.speed_name()
+            )
+        })?,
+    };
+
+    let fd = imported.stream.as_raw_fd();
+    vhci.attach(port.port, fd, &imported.device)?;
+
+    // Dropping the stream closes our fd; the kernel grabbed a reference to
+    // the socket during the sysfs write, so the USB/IP session stays alive.
+    drop(imported.stream);
+
+    let mut port = port;
+    // Give the kernel a moment to mark the port as used and enumerate.
+    for _ in 0..20 {
+        if let Ok(ports) = vhci.ports() {
+            if let Some(now) = ports.into_iter().find(|p| p.port == port.port) {
+                port = now;
+                if port.is_used() {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    Ok(AttachResult {
+        device: imported.device,
+        port,
+    })
+}
+
+/// Detach a vhci port.
+pub fn detach(port: u32, sys_root: &Path, allow_modprobe: bool) -> Result<()> {
+    let vhci = Vhci::ensure(sys_root, allow_modprobe)?;
+    vhci.detach(port)
+}
+
+/// Build a helpful hint for `Connection refused` errors.
+pub fn explain_io(err: &io::Error) -> Option<&'static str> {
+    match err.kind() {
+        io::ErrorKind::ConnectionRefused => Some(
+            "is usbflowd running on the server, and is the port reachable (WireGuard/firewall)?",
+        ),
+        io::ErrorKind::TimedOut => Some("handshake timed out (network or token problem?)"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_parsing() {
+        assert_eq!(
+            Endpoint::parse("vps.example.com").unwrap(),
+            Endpoint {
+                host: "vps.example.com".into(),
+                port: 3240
+            }
+        );
+        assert_eq!(
+            Endpoint::parse("10.0.0.2:4000").unwrap(),
+            Endpoint {
+                host: "10.0.0.2".into(),
+                port: 4000
+            }
+        );
+        assert_eq!(
+            Endpoint::parse("[fd00::1]:3240").unwrap(),
+            Endpoint {
+                host: "fd00::1".into(),
+                port: 3240
+            }
+        );
+        assert_eq!(Endpoint::parse("[fd00::1]").unwrap().port, 3240);
+        assert!(Endpoint::parse("host:notaport").is_err());
+        assert!(Endpoint::parse("").is_err());
+        assert_eq!(
+            Endpoint::parse("[fd00::1]:3240").unwrap().display(),
+            "[fd00::1]:3240"
+        );
+    }
+}

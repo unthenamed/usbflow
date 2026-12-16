@@ -1,0 +1,230 @@
+//! Bind/unbind a USB device to/from the kernel `usbip-host` stub driver.
+//!
+//! The kernel stub does the actual USB/IP data plane; this module only drives
+//! the sysfs control files. The sequence mirrors the reference `usbip` tool:
+//!
+//! bind:
+//!   echo "<busid>" > /sys/bus/usb/drivers/<current>/unbind
+//!   echo "add <busid>" > /sys/bus/usb/drivers/usbip-host/match_busid
+//!   echo "<busid>" > /sys/bus/usb/drivers/usbip-host/bind
+//!
+//! unbind:
+//!   echo "-1" > <device>/usbip_sockfd        (stop an active session)
+//!   echo "<busid>" > /sys/bus/usb/drivers/usbip-host/unbind
+//!   echo "del <busid>" > .../usbip-host/match_busid
+//!   echo "<busid>" > .../usbip-host/rebind   (reprobe normal drivers)
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use usbip_proto::{SDEV_ST_USED, ST_DEV_BUSY};
+
+use crate::sysfs::{is_safe_busid, LocalDevice, Sysfs, USBIP_HOST_DRIVER};
+use crate::system;
+
+#[derive(Debug, Clone)]
+pub struct BindInfo {
+    pub busid: String,
+    pub original_driver: Option<String>,
+    /// True when someone else had already bound the device to usbip-host.
+    pub already_bound: bool,
+}
+
+/// Bind `busid` to `usbip-host`, unbinding its current driver first.
+pub fn bind(sysfs: &Sysfs, busid: &str, allow_modprobe: bool) -> Result<BindInfo> {
+    if !is_safe_busid(busid) {
+        bail!("invalid busid {busid:?}");
+    }
+    let dev = sysfs
+        .find(busid)?
+        .with_context(|| format!("USB device {busid} not found"))?;
+
+    if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
+        return Ok(BindInfo {
+            busid: busid.to_string(),
+            original_driver: None,
+            already_bound: true,
+        });
+    }
+    if dev.device.b_device_class == 0x09 {
+        bail!("refusing to export the hub {busid}");
+    }
+
+    if !sysfs.usbip_host_dir().is_dir() && !system::ensure_module("usbip-host", allow_modprobe)? {
+        bail!(
+            "kernel driver usbip-host is not available; install the `usbip` kernel modules \
+             and run `modprobe usbip-host`"
+        );
+    }
+    if !sysfs.usbip_host_dir().is_dir() {
+        bail!(
+            "{} is missing after loading usbip-host",
+            sysfs.usbip_host_dir().display()
+        );
+    }
+
+    let original_driver = dev.driver.clone();
+    if let Some(driver) = &original_driver {
+        let unbind = sysfs.driver_dir(driver).join("unbind");
+        system::write_sysfs(&unbind, busid)
+            .with_context(|| format!("cannot unbind {busid} from driver {driver}"))?;
+        let ok = wait_until(Duration::from_secs(2), || {
+            sysfs
+                .find(busid)
+                .ok()
+                .flatten()
+                .map(|d| d.driver.is_none())
+                .unwrap_or(false)
+        });
+        if !ok {
+            bail!("timed out waiting for {busid} to be released by driver {driver}");
+        }
+    }
+
+    // The stub driver only claims busids listed in match_busid.
+    let match_attr = sysfs.usbip_host_dir().join("match_busid");
+    if let Err(err) = system::write_sysfs(&match_attr, &format!("add {busid}")) {
+        restore_with_probe(sysfs, busid);
+        return Err(err).with_context(|| format!("cannot add {busid} to usbip-host match table"));
+    }
+
+    let bind_path = sysfs.usbip_host_dir().join("bind");
+    if let Err(err) = system::write_sysfs(&bind_path, busid) {
+        // Try hard to leave the machine in a usable state.
+        force_release(sysfs, busid);
+        return Err(err).with_context(|| {
+            format!(
+                "cannot bind {busid} to usbip-host; is the device still in use? \
+                 (device was restored to its previous driver)"
+            )
+        });
+    }
+
+    let ok = wait_until(Duration::from_secs(3), || {
+        sysfs
+            .find(busid)
+            .ok()
+            .flatten()
+            .map(|d| d.is_exported() && d.usbip_status.is_some())
+            .unwrap_or(false)
+    });
+    if !ok {
+        let now = sysfs.find(busid).ok().flatten();
+        force_release(sysfs, busid);
+        bail!(
+            "usbip-host did not expose {busid} (driver now: {:?})",
+            now.and_then(|d| d.driver)
+        );
+    }
+
+    tracing::info!(busid, previous_driver = ?original_driver, "device exported");
+    Ok(BindInfo {
+        busid: busid.to_string(),
+        original_driver,
+        already_bound: false,
+    })
+}
+
+/// Unbind a device from `usbip-host` and let the USB core probe its normal
+/// drivers again.
+pub fn unbind(
+    sysfs: &Sysfs,
+    busid: &str,
+    _original_driver: Option<&str>,
+) -> Result<Option<String>> {
+    if !is_safe_busid(busid) {
+        bail!("invalid busid {busid:?}");
+    }
+    let Some(dev) = sysfs.find(busid)? else {
+        return Ok(None);
+    };
+
+    if dev.driver.as_deref() != Some(USBIP_HOST_DRIVER) {
+        return Ok(dev.driver);
+    }
+
+    // Ask the kernel to stop the USB/IP session before unbinding.
+    if dev.usbip_status == Some(SDEV_ST_USED) {
+        let attr = sysfs.device_dir(busid).join("usbip_sockfd");
+        let _ = system::write_sysfs(&attr, "-1");
+        wait_until(Duration::from_secs(2), || {
+            sysfs
+                .find(busid)
+                .ok()
+                .flatten()
+                .and_then(|d| d.usbip_status)
+                .map(|s| s != SDEV_ST_USED)
+                .unwrap_or(true)
+        });
+    }
+
+    let unbind_path = sysfs.usbip_host_dir().join("unbind");
+    system::write_sysfs(&unbind_path, busid)
+        .with_context(|| format!("cannot unbind {busid} from usbip-host"))?;
+
+    // Remove it from the match table, then trigger a normal reprobe.
+    let match_attr = sysfs.usbip_host_dir().join("match_busid");
+    let _ = system::write_sysfs(&match_attr, &format!("del {busid}"));
+
+    let rebind = sysfs.usbip_host_dir().join("rebind");
+    if system::write_sysfs(&rebind, busid).is_err() {
+        restore_with_probe(sysfs, busid);
+    }
+
+    wait_until(Duration::from_secs(3), || {
+        sysfs
+            .find(busid)
+            .ok()
+            .flatten()
+            .and_then(|d| d.driver)
+            .is_some()
+    });
+
+    let driver = sysfs.find(busid)?.and_then(|d| d.driver);
+    tracing::info!(busid, driver = ?driver, "device released");
+    Ok(driver)
+}
+
+/// Best-effort recovery: release usbip-host (if bound), clear the match table
+/// and ask the USB core to probe a driver.
+fn force_release(sysfs: &Sysfs, busid: &str) {
+    let dev = sysfs.find(busid).ok().flatten();
+    if dev.as_ref().map(|d| d.is_exported()).unwrap_or(false) {
+        let _ = system::write_sysfs(&sysfs.usbip_host_dir().join("unbind"), busid);
+    }
+    let _ = system::write_sysfs(
+        &sysfs.usbip_host_dir().join("match_busid"),
+        &format!("del {busid}"),
+    );
+    restore_with_probe(sysfs, busid);
+}
+
+fn restore_with_probe(sysfs: &Sysfs, busid: &str) {
+    let probe = sysfs.drivers_probe();
+    if let Err(err) = system::write_sysfs(&probe, busid) {
+        tracing::warn!(busid, error = %err, "could not reprobe device");
+    }
+}
+
+pub fn is_busy(dev: &LocalDevice) -> bool {
+    dev.usbip_status == Some(SDEV_ST_USED)
+}
+
+/// Expose the busy status code so the server can answer correctly.
+pub fn busy_status() -> u32 {
+    ST_DEV_BUSY
+}
+
+fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}

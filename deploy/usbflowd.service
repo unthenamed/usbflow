@@ -1,0 +1,41 @@
+# usbflowd — USB/IP server
+#
+# Install:
+#   sudo install -m0644 deploy/usbflowd.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now usbflowd
+
+[Unit]
+Description=usbflow USB/IP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/usbflowd run --config /etc/usbflow/usbflowd.toml
+Restart=on-failure
+RestartSec=2s
+
+# The daemon needs uid 0: it writes USB sysfs attributes and binds drivers.
+User=root
+
+# State lives here (state_file default is /run/usbflow/state.json).
+RuntimeDirectory=usbflow
+RuntimeDirectoryMode=0750
+
+# Reasonable hardening; /dev, /proc and /sys remain writable API filesystems.
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+# If `modprobe = true` in the config, modprobe needs to run as root.
+# To forbid module loading entirely, set `modprobe = false` and pre-load
+# usbip-host before starting the service.
+
+[Install]
+WantedBy=multi-user.target

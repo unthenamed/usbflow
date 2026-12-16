@@ -1,0 +1,9 @@
+[package]
+name = "usbip-proto"
+description = "USB/IP wire protocol (v1.1.1) codec used by usbflow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
