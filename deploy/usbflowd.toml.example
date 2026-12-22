@@ -1,4 +1,4 @@
-# usbflowd configuration
+# usbflow server configuration (`usbflow server`)
 #
 # Keep the listener on a private VPN interface. USB/IP itself is unencrypted;
 # see README "Keamanan".

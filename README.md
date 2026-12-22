@@ -11,11 +11,11 @@ Laptop rumah (server)                       VPS (client)
 │      │                   │               │      ▲                   │
 │  usbip-host (kernel)     │  USB/IP/TCP   │  vhci-hcd (kernel)       │
 │      ▲                   │◄─────────────►│      ▲                   │
-│  usbflowd (Rust)         │  WireGuard    │  usbflow (Rust)          │
+│  usbflow node (Rust)     │  WireGuard    │  usbflow client (Rust)   │
 └──────────────────────────┘               └──────────────────────────┘
 ```
 
-Arah sebaliknya juga sama: jalankan `usbflowd` di VPS, lalu `usbflow attach` dari laptop.
+Arah sebaliknya juga sama: jalankan `usbflow server` di VPS, lalu `usbflow attach` dari laptop.
 
 ---
 
@@ -23,12 +23,13 @@ Arah sebaliknya juga sama: jalankan `usbflowd` di VPS, lalu `usbflow attach` dar
 
 usbflow punya dua lapisan yang bisa dipakai terpisah atau bersamaan:
 
-| Mode | Binary | Model |
+| Mode | Perintah | Model |
 |---|---|---|
-| **CLI klasik (v1)** | `usbflowd` + `usbflow` | Satu server mengekspor device; client memilih dan meng-attach manual. |
-| **Node/client (v2)** | `usbflow-node` + `usbflow-client` | Node mengekspor **port fisik** dan mendaftar ke client; client menyetujui node lalu meng-attach port secara otomatis. |
+| **CLI klasik (v1)** | `usbflow server` + `usbflow list/attach` | Satu server mengekspor device; client memilih dan meng-attach manual. |
+| **Node/client (v2)** | `usbflow node` + `usbflow client` | Node mengekspor **port fisik** dan mendaftar ke client; client menyetujui node lalu meng-attach port secara otomatis. |
+| **Gabungan** | `usbflow both` | Node dan client berjalan sekaligus dalam satu proses. |
 
-Mode v2 adalah yang ditujukan untuk "colok apa saja, langsung muncul di VPS". Mode v1 tetap tersedia untuk kontrol manual.
+Semua peran ada dalam **satu binary** `usbflow`; pilih lewat subcommand. Mode v2 adalah yang ditujukan untuk "colok apa saja, langsung muncul di VPS". Mode v1 tetap tersedia untuk kontrol manual.
 
 ### Node = port fisik, bukan device
 
@@ -61,7 +62,7 @@ sudo cp deploy/node.toml.example /etc/usbflow/node.toml
 sudo editor /etc/usbflow/node.toml        # isi node_id, usbip_listen, clients
 openssl rand -hex 32 | sudo tee /etc/usbflow/token >/dev/null
 sudo chmod 600 /etc/usbflow/token
-sudo usbflow-node run -c /etc/usbflow/node.toml
+sudo usbflow node run -c /etc/usbflow/node.toml
 ```
 
 Buka dashboard node lewat SSH tunnel:
@@ -80,16 +81,24 @@ sudo cp deploy/client.toml.example /etc/usbflow/client.toml
 sudo editor /etc/usbflow/client.toml      # listen di IP WireGuard
 sudo cp /path/ke/token /etc/usbflow/token # token yang sama
 sudo chmod 600 /etc/usbflow/token
-sudo usbflow-client run -c /etc/usbflow/client.toml
+sudo usbflow client run -c /etc/usbflow/client.toml
 ```
 
 Buka `http://127.0.0.1:8081` (SSH tunnel) untuk menyetujui node dan memilih port. Dengan `auto_approve = true` node bertoken valid langsung disetujui.
 
 ```bash
-sudo usbflow-node ports            # daftar port + status
-sudo usbflow-client status         # port vhci lokal
-sudo usbflow-client status --json
+sudo usbflow node ports            # daftar port + status
+sudo usbflow client status         # port vhci lokal
+sudo usbflow client status --json
 ```
+
+Kalau satu mesin berfungsi sebagai node sekaligus client, jalankan keduanya dalam satu proses:
+
+```bash
+sudo usbflow both -n /etc/usbflow/node.toml -c /etc/usbflow/client.toml
+```
+
+Pastikan port web/kontrol tidak bentrok (default node web `8080` dan USB/IP `3240`, client kontrol `3241` dan web `8081`) dan `clients` di `node.toml` menunjuk endpoint kontrol client (mis. `127.0.0.1:3241` untuk loopback).
 
 ### Perilaku yang perlu diketahui
 
@@ -126,10 +135,11 @@ Rust menangani semuanya yang bisa dan layak ditangani di userspace: protokol USB
 ### Sudah ada
 
 - **USB/IP v1.1.1** — `OP_REQ_DEVLIST`, `OP_REP_DEVLIST`, `OP_REQ_IMPORT`, `OP_REP_IMPORT`, big-endian, struct wire-compatible dengan `usbip` Linux.
-- **Server daemon** (`usbflowd`) dengan listener TCP, thread per koneksi, graceful shutdown.
+- **Server daemon** (`usbflow server`) dengan listener TCP, thread per koneksi, graceful shutdown.
 - **Client CLI** (`usbflow`): `list`, `attach`, `detach`, `status`, `local`, `bind`, `unbind`, `doctor`.
-- **Node daemon** (`usbflow-node`): ekspor per port fisik, pre-arm `match_busid`, auto-klaim saat device muncul, dashboard web, multi-client.
-- **Client daemon** (`usbflow-client`): kontrol listener, persetujuan node, multi-node, auto attach/reattach ke vhci, dashboard web.
+- **Node daemon** (`usbflow node`): ekspor per port fisik, pre-arm `match_busid`, auto-klaim saat device muncul, dashboard web, multi-client.
+- **Client daemon** (`usbflow client`): kontrol listener, persetujuan node, multi-node, auto attach/reattach ke vhci, dashboard web.
+- **Mode gabungan** (`usbflow both`): menjalankan node dan client dalam satu proses; berhenti bersih jika salah satunya exit atau menerima signal.
 - **Protokol kontrol node↔client**: newline-delimited JSON di atas TCP, token yang sama dengan USB/IP, push state sehingga reattach tidak menunggu polling.
 - **Uevent netlink + polling fallback** untuk mendeteksi device baru secepat kernel memberi tahu.
 - **Deteksi vhci mati** dan attach ulang otomatis setelah node restart atau sesi USB/IP putus.
@@ -200,10 +210,12 @@ cargo test --workspace
 
 Binary:
 
-- `target/release/usbflowd` — server USB/IP klasik
-- `target/release/usbflow` — CLI client/manager
-- `target/release/usbflow-node` — node daemon (port exporter)
-- `target/release/usbflow-client` — client daemon (port consumer)
+- `target/release/usbflow` — satu binary untuk semua peran:
+  - `usbflow node` — node daemon (port exporter)
+  - `usbflow client` — client daemon (port consumer)
+  - `usbflow both` — node + client dalam satu proses
+  - `usbflow server` — server USB/IP klasik (dulu `usbflowd`)
+  - `usbflow list/attach/detach/status/local/bind/unbind/doctor` — CLI klasik
 
 Install:
 
@@ -214,8 +226,7 @@ sudo make install          # ke /usr/local/bin + systemd unit + config contoh
 atau manual:
 
 ```bash
-sudo install -m 0755 target/release/usbflowd target/release/usbflow \
-  target/release/usbflow-node target/release/usbflow-client /usr/local/bin/
+sudo install -m 0755 target/release/usbflow /usr/local/bin/
 ```
 
 ---
@@ -253,16 +264,16 @@ token_file = "/etc/usbflow/token"
 ### 2. Jalankan
 
 ```bash
-sudo usbflowd run --config /etc/usbflow/usbflowd.toml
-# atau
+sudo usbflow server run --config /etc/usbflow/usbflowd.toml
+# atau (unit systemd usbflowd.service memanggil perintah yang sama)
 sudo systemctl enable --now usbflowd
 ```
 
 Cek device lokal:
 
 ```bash
-sudo usbflowd devices
-sudo usbflow local          # sama, dari binary client
+sudo usbflow server devices
+sudo usbflow local          # sama, lewat CLI lokal
 ```
 
 Contoh output:
@@ -348,7 +359,7 @@ Tidak ada perbedaan kode. Cukup tukar peran:
 
 ```bash
 # di VPS
-sudo usbflowd run -c /etc/usbflow/usbflowd.toml
+sudo usbflow server run -c /etc/usbflow/usbflowd.toml
 
 # di laptop
 usbflow list <ip-wireguard-vps>:3240
@@ -408,7 +419,7 @@ Firewall (nftables/ufw) cukup izinkan `10.8.0.0/24` ke port 3240.
 
 ```bash
 sudo usbflow doctor
-sudo usbflowd check -c /etc/usbflow/usbflowd.toml
+sudo usbflow server check -c /etc/usbflow/usbflowd.toml
 ```
 
 | Gejala | Penyebab / solusi |
@@ -428,7 +439,8 @@ Log daemon:
 ```bash
 journalctl -u usbflowd -f
 # atau foreground
-sudo usbflowd run -c ... --log-level debug
+sudo usbflow server run -c ... --log-level debug
+# node/client/both: journalctl -u usbflow-node / usbflow-client / usbflow-both
 ```
 
 ---
@@ -452,8 +464,7 @@ usbflow/
 │       │   ├── sysfs.rs       # enumerasi USB dari sysfs
 │       │   ├── system.rs      # root/modprobe/sysfs helper
 │       │   ├── vhci.rs        # parser status + attach/detach vhci
-│       │   ├── bin/usbflowd.rs
-│       │   └── bin/usbflow.rs
+│       │   └── bin/usbflow.rs  # satu binary: node/client/both/server + CLI
 │       └── tests/handshake.rs # integrasi TCP
 ├── deploy/                    # systemd unit + contoh config
 └── docs/ARCHITECTURE.md

@@ -1,4 +1,4 @@
-# usbflowd — USB/IP server
+# usbflow server — classic USB/IP server
 #
 # Install:
 #   sudo install -m0644 deploy/usbflowd.service /etc/systemd/system/
@@ -12,7 +12,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/usbflowd run --config /etc/usbflow/usbflowd.toml
+ExecStart=/usr/local/bin/usbflow server run --config /etc/usbflow/usbflowd.toml
 Restart=on-failure
 RestartSec=2s
 

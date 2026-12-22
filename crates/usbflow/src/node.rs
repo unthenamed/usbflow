@@ -96,7 +96,7 @@ impl NodeDaemon {
             anyhow::bail!("/sys/bus/usb is missing: the node daemon needs Linux sysfs");
         }
         if !system::is_root() {
-            anyhow::bail!("usbflow-node must run as root to bind USB devices and write sysfs");
+            anyhow::bail!("usbflow node must run as root to bind USB devices and write sysfs");
         }
         let token = cfg.token()?;
         let usbip_port = cfg
@@ -132,6 +132,12 @@ impl NodeDaemon {
             link_status: Mutex::new(BTreeMap::new()),
             cfg,
         }))
+    }
+
+    /// Shared flag that asks the daemon to stop; used by the combined
+    /// `usbflow both` mode to shut one role down when the other exits.
+    pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
     }
 
     pub fn run(self: Arc<Self>) -> Result<()> {

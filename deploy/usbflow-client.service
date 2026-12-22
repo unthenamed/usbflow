@@ -1,4 +1,4 @@
-# usbflow-client — consume USB ports from registered nodes
+# usbflow client — consume USB ports from registered nodes
 #
 # Install:
 #   sudo install -m0644 deploy/usbflow-client.service /etc/systemd/system/
@@ -12,7 +12,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/usbflow-client run --config /etc/usbflow/client.toml
+ExecStart=/usr/local/bin/usbflow client run --config /etc/usbflow/client.toml
 Restart=on-failure
 RestartSec=2s
 

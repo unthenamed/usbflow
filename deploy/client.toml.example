@@ -1,4 +1,4 @@
-# usbflow-client configuration
+# usbflow client configuration (`usbflow client`)
 #
 # A client accepts control connections from nodes, shows them in its
 # dashboard and attaches the enabled ports to vhci-hcd.

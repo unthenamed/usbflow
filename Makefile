@@ -24,11 +24,10 @@ clippy:
 
 install: build
 	install -d "$(BINDIR)"
-	install -m 0755 target/release/usbflow target/release/usbflowd \
-		target/release/usbflow-node target/release/usbflow-client "$(BINDIR)/"
+	install -m 0755 target/release/usbflow "$(BINDIR)/"
 	install -d "$(UNITDIR)"
 	install -m 0644 deploy/usbflowd.service deploy/usbflow-node.service \
-		deploy/usbflow-client.service "$(UNITDIR)/"
+		deploy/usbflow-client.service deploy/usbflow-both.service "$(UNITDIR)/"
 	install -d -m 0755 "$(CONFDIR)"
 	if [ ! -e "$(CONFDIR)/usbflowd.toml" ]; then \
 		install -m 0640 deploy/usbflowd.toml.example "$(CONFDIR)/usbflowd.toml"; \
@@ -47,12 +46,13 @@ install: build
 	@echo "  4. systemctl daemon-reload"
 	@echo "  5. on the exporter: systemctl enable --now usbflow-node"
 	@echo "     on the consumer: systemctl enable --now usbflow-client"
+	@echo "     or both on one host: systemctl enable --now usbflow-both"
 
 uninstall:
 	rm -f "$(BINDIR)/usbflow" "$(BINDIR)/usbflowd" \
 		"$(BINDIR)/usbflow-node" "$(BINDIR)/usbflow-client"
 	rm -f "$(UNITDIR)/usbflowd.service" "$(UNITDIR)/usbflow-node.service" \
-		"$(UNITDIR)/usbflow-client.service"
+		"$(UNITDIR)/usbflow-client.service" "$(UNITDIR)/usbflow-both.service"
 	@echo "Config kept in $(CONFDIR) (remove manually if desired)."
 
 clean:

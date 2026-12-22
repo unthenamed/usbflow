@@ -14,18 +14,6 @@ path = "src/lib.rs"
 name = "usbflow"
 path = "src/bin/usbflow.rs"
 
-[[bin]]
-name = "usbflowd"
-path = "src/bin/usbflowd.rs"
-
-[[bin]]
-name = "usbflow-node"
-path = "src/bin/usbflow-node.rs"
-
-[[bin]]
-name = "usbflow-client"
-path = "src/bin/usbflow-client.rs"
-
 [dependencies]
 usbip-proto = { path = "../usbip-proto" }
 anyhow = "1"

@@ -180,7 +180,7 @@ function render() {
     (sum, n) => sum + n.ports.filter((p) => p.attachment).length, 0);
   $('pending-count').textContent = state.nodes.filter((n) => n.status === 'pending').length;
   if (!state.nodes.length) {
-    $('nodes').innerHTML = '<div class="empty">Belum ada node yang mendaftar. Jalankan usbflow-node dan arahkan ke client ini.</div>';
+    $('nodes').innerHTML = '<div class="empty">Belum ada node yang mendaftar. Jalankan `usbflow node` dan arahkan ke client ini.</div>';
   } else {
     $('nodes').innerHTML = state.nodes.map(renderNode).join('');
   }

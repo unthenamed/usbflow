@@ -73,7 +73,7 @@ impl Server {
             bail!("/sys/bus/usb is missing: this daemon needs Linux sysfs and root privileges");
         }
         if !system::is_root() {
-            bail!("usbflowd must run as root to bind USB devices and write sysfs attributes");
+            bail!("usbflow server must run as root to bind USB devices and write sysfs attributes");
         }
         if !sysfs.usbip_host_dir().is_dir() && !system::ensure_module("usbip-host", cfg.modprobe)? {
             bail!(
@@ -668,7 +668,7 @@ fn stream_fd(stream: &TcpStream) -> i32 {
     stream.as_raw_fd()
 }
 
-/// Utility used by `usbflowd check`: show why an import would fail.
+/// Utility used by `usbflow server check`: show why an import would fail.
 pub fn device_exportability(cfg: &Config, sysfs: &Sysfs, busid: &str) -> Result<String> {
     let dev = sysfs
         .find(busid)?

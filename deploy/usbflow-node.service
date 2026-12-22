@@ -1,4 +1,4 @@
-# usbflow-node — expose local USB ports to remote clients
+# usbflow node — expose local USB ports to remote clients
 #
 # Install:
 #   sudo install -m0644 deploy/usbflow-node.service /etc/systemd/system/
@@ -12,7 +12,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/usbflow-node run --config /etc/usbflow/node.toml
+ExecStart=/usr/local/bin/usbflow node run --config /etc/usbflow/node.toml
 Restart=on-failure
 RestartSec=2s
 

@@ -156,7 +156,7 @@ impl ClientDaemon {
             anyhow::bail!("/sys/bus/usb is missing: the client daemon needs Linux sysfs");
         }
         if !system::is_root() {
-            anyhow::bail!("usbflow-client must run as root to attach devices to vhci-hcd");
+            anyhow::bail!("usbflow client must run as root to attach devices to vhci-hcd");
         }
         let token = cfg.token()?;
         let state: ClientState = load_or_default(&cfg.state_file)?;
@@ -173,6 +173,12 @@ impl ClientDaemon {
             sys_root: PathBuf::from("/sys"),
             cfg,
         }))
+    }
+
+    /// Shared flag that asks the daemon to stop; used by the combined
+    /// `usbflow both` mode to shut one role down when the other exits.
+    pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
     }
 
     pub fn run(self: Arc<Self>) -> Result<()> {

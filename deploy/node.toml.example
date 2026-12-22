@@ -1,4 +1,4 @@
-# usbflow-node configuration
+# usbflow node configuration (`usbflow node`)
 #
 # A node owns physical USB ports. Select ports in the local dashboard
 # (http://127.0.0.1:8080 by default); the selection is persisted in

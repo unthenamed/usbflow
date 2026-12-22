@@ -1,17 +1,26 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::Ordering;
+use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use usbflow::client::{self, Endpoint};
+use usbflow::client_config::{ClientConfig, DEFAULT_CLIENT_CONFIG};
+use usbflow::client_daemon::ClientDaemon;
 use usbflow::config::{Config, DEFAULT_CONFIG_PATH};
+use usbflow::daemon_state::{load_or_default, NodeState};
 use usbflow::doctor::{self, Level};
 use usbflow::export;
+use usbflow::node::NodeDaemon;
+use usbflow::node_config::{NodeConfig, DEFAULT_NODE_CONFIG};
 use usbflow::print_table;
+use usbflow::server::Server;
 use usbflow::sysfs::Sysfs;
+use usbflow::system;
 use usbflow::vhci::Vhci;
 use usbip_proto::ExportableDevice;
 
@@ -19,12 +28,13 @@ use usbip_proto::ExportableDevice;
 #[command(
     name = "usbflow",
     version,
-    about = "Realtime USB forwarding: attach a remote Linux USB device as if it were local",
+    about = "Realtime USB forwarding: run as a node, a client, or both",
     long_about = None
 )]
 struct Cli {
-    #[arg(long, global = true, default_value = "warn")]
-    log_level: String,
+    /// Override the configured log level (error|warn|info|debug|trace).
+    #[arg(long, global = true)]
+    log_level: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -32,7 +42,48 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// List devices exported by a remote usbflowd.
+    /// Run as a node: expose local USB physical ports to clients.
+    Node {
+        /// Node configuration file.
+        #[arg(short, long, global = true, default_value = DEFAULT_NODE_CONFIG)]
+        config: PathBuf,
+
+        #[command(subcommand)]
+        command: Option<NodeCommand>,
+    },
+
+    /// Run as a client: consume USB ports from registered nodes.
+    Client {
+        /// Client configuration file.
+        #[arg(short, long, global = true, default_value = DEFAULT_CLIENT_CONFIG)]
+        config: PathBuf,
+
+        #[command(subcommand)]
+        command: Option<ClientCommand>,
+    },
+
+    /// Run both the node and client daemons in this process.
+    Both {
+        /// Node configuration file.
+        #[arg(short = 'n', long = "node-config", default_value = DEFAULT_NODE_CONFIG)]
+        node_config: PathBuf,
+
+        /// Client configuration file.
+        #[arg(short = 'c', long = "client-config", default_value = DEFAULT_CLIENT_CONFIG)]
+        client_config: PathBuf,
+    },
+
+    /// Classic USB/IP server (formerly usbflowd).
+    Server {
+        /// Server configuration file.
+        #[arg(short, long, global = true, default_value = DEFAULT_CONFIG_PATH)]
+        config: PathBuf,
+
+        #[command(subcommand)]
+        command: Option<ServerCommand>,
+    },
+
+    /// List devices exported by a remote node/server.
     List {
         #[command(flatten)]
         remote: RemoteArgs,
@@ -91,6 +142,46 @@ enum Command {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum NodeCommand {
+    /// Run the node daemon (default).
+    Run,
+    /// Validate the config and the kernel environment.
+    Check,
+    /// List USB ports and their node state.
+    Ports {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ClientCommand {
+    /// Run the client daemon (default).
+    Run,
+    /// Validate the config and the kernel environment.
+    Check,
+    /// Show local vhci ports.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ServerCommand {
+    /// Run the server (default).
+    Run,
+    /// Validate the configuration and the kernel environment.
+    Check,
+    /// List local USB devices and their export state.
+    Devices {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Args, Debug, Clone)]
 struct RemoteArgs {
     /// host, host:port, or [IPv6]:port. Default port is 3240.
@@ -127,6 +218,40 @@ struct PortRow {
     busid: String,
 }
 
+#[derive(Serialize)]
+struct VhciRow {
+    hub: String,
+    port: u32,
+    status: String,
+    speed: u32,
+    busid: String,
+}
+
+#[derive(Serialize)]
+struct LocalRow {
+    busid: String,
+    vid_pid: String,
+    speed: String,
+    driver: Option<String>,
+    usbip_status: Option<String>,
+    product: Option<String>,
+    exported: bool,
+    in_use: bool,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct NodePortRow {
+    busid: String,
+    present: bool,
+    enabled: bool,
+    vid_pid: Option<String>,
+    product: Option<String>,
+    driver: Option<String>,
+    exported: bool,
+    in_use: bool,
+}
+
 fn main() -> ExitCode {
     match real_main() {
         Ok(code) => code,
@@ -144,9 +269,296 @@ fn main() -> ExitCode {
 
 fn real_main() -> Result<ExitCode> {
     let cli = Cli::parse();
-    usbflow::init_tracing(&cli.log_level);
-
+    let log_override = cli.log_level.as_deref();
     match cli.command {
+        Command::Node { config, command } => {
+            let cfg = NodeConfig::load(&config)?;
+            usbflow::init_tracing(log_override.unwrap_or_else(|| cfg.log_level()));
+            match command.unwrap_or(NodeCommand::Run) {
+                NodeCommand::Run => {
+                    let daemon = NodeDaemon::new(cfg)?;
+                    daemon.run()?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                NodeCommand::Check => node_check(&cfg, &config),
+                NodeCommand::Ports { json } => node_ports(&cfg, json),
+            }
+        }
+        Command::Client { config, command } => {
+            let cfg = ClientConfig::load(&config)?;
+            usbflow::init_tracing(log_override.unwrap_or_else(|| cfg.log_level()));
+            match command.unwrap_or(ClientCommand::Run) {
+                ClientCommand::Run => {
+                    let daemon = ClientDaemon::new(cfg)?;
+                    daemon.run()?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                ClientCommand::Check => client_check(&cfg, &config),
+                ClientCommand::Status { json } => client_status(&cfg, json),
+            }
+        }
+        Command::Both {
+            node_config,
+            client_config,
+        } => {
+            run_both(&node_config, &client_config, log_override)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Server { config, command } => match command.unwrap_or(ServerCommand::Run) {
+            ServerCommand::Run => {
+                let cfg = Config::load(&config)?;
+                usbflow::init_tracing(log_override.unwrap_or_else(|| cfg.log_level()));
+                let server = Server::new(cfg)?;
+                server.run()?;
+                Ok(ExitCode::SUCCESS)
+            }
+            ServerCommand::Check => {
+                usbflow::init_tracing(log_override.unwrap_or("warn"));
+                server_check(&config)
+            }
+            ServerCommand::Devices { json } => {
+                usbflow::init_tracing(log_override.unwrap_or("warn"));
+                server_devices(json)
+            }
+        },
+        command => {
+            usbflow::init_tracing(log_override.unwrap_or("warn"));
+            run_classic(command)
+        }
+    }
+}
+
+fn run_both(node_config: &Path, client_config: &Path, log_override: Option<&str>) -> Result<()> {
+    let node_cfg = NodeConfig::load(node_config)?;
+    let client_cfg = ClientConfig::load(client_config)?;
+    usbflow::init_tracing(log_override.unwrap_or_else(|| node_cfg.log_level()));
+    let node = NodeDaemon::new(node_cfg)?;
+    let client = ClientDaemon::new(client_cfg)?;
+    let node_shutdown = node.shutdown_handle();
+    let client_shutdown = client.shutdown_handle();
+    let node_thread = thread::Builder::new()
+        .name("usbflow-node".into())
+        .spawn(move || node.run())?;
+    let client_thread = thread::Builder::new()
+        .name("usbflow-client".into())
+        .spawn(move || client.run())?;
+
+    while !node_thread.is_finished() && !client_thread.is_finished() {
+        thread::sleep(Duration::from_millis(100));
+    }
+    // One role stopped (error or signal): ask the other one to shut down so
+    // both device exports and vhci attachments are released cleanly.
+    node_shutdown.store(true, Ordering::Relaxed);
+    client_shutdown.store(true, Ordering::Relaxed);
+    let node_result = node_thread
+        .join()
+        .map_err(|_| anyhow!("node thread panicked"))?;
+    let client_result = client_thread
+        .join()
+        .map_err(|_| anyhow!("client thread panicked"))?;
+    match (node_result, client_result) {
+        (Err(err), _) => Err(err),
+        (_, Err(err)) => Err(err),
+        _ => Ok(()),
+    }
+}
+
+fn node_check(cfg: &NodeConfig, path: &Path) -> Result<ExitCode> {
+    cfg.validate()?;
+    if !system::sysfs_available() {
+        bail!("/sys/bus/usb is missing");
+    }
+    if !system::is_root() {
+        bail!("node daemon must run as root");
+    }
+    if !system::ensure_module("usbip-host", cfg.modprobe)? {
+        bail!("usbip-host is not available");
+    }
+    println!("config ok: {}", path.display());
+    println!("node_id: {}", cfg.node_id());
+    println!("usbip: {}", cfg.usbip_listen);
+    println!("web: {}", cfg.web_listen);
+    println!("clients: {:?}", cfg.clients);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn node_ports(cfg: &NodeConfig, json: bool) -> Result<ExitCode> {
+    let sysfs = Sysfs::new();
+    let ports = sysfs.physical_ports().context("cannot enumerate ports")?;
+    let devices = sysfs.devices().unwrap_or_default();
+    let state: NodeState = load_or_default(&cfg.state_file)?;
+    let rows: Vec<NodePortRow> = ports
+        .into_iter()
+        .map(|port| {
+            let dev = devices.iter().find(|dev| dev.device.busid == port.busid);
+            NodePortRow {
+                enabled: state.enabled_ports.contains(&port.busid),
+                present: dev.is_some() || port.occupied,
+                vid_pid: dev.map(|dev| dev.vid_pid()),
+                product: dev.and_then(|dev| dev.product.clone()),
+                driver: dev.and_then(|dev| dev.driver.clone()),
+                exported: dev.map(|dev| dev.is_exported()).unwrap_or(false),
+                in_use: dev.map(|dev| dev.is_in_use()).unwrap_or(false),
+                busid: port.busid,
+            }
+        })
+        .collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        let table: Vec<Vec<String>> = rows
+            .iter()
+            .map(|row| {
+                vec![
+                    row.busid.clone(),
+                    if row.present { "yes" } else { "-" }.into(),
+                    row.vid_pid.clone().unwrap_or_else(|| "-".into()),
+                    row.product.clone().unwrap_or_else(|| "-".into()),
+                    row.driver.clone().unwrap_or_else(|| "-".into()),
+                    if row.exported { "yes" } else { "-" }.into(),
+                    if row.in_use { "yes" } else { "-" }.into(),
+                ]
+            })
+            .collect();
+        print_table(
+            &[
+                "BUSID", "PRESENT", "VID:PID", "PRODUCT", "DRIVER", "EXPORTED", "IN_USE",
+            ],
+            &table,
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn client_check(cfg: &ClientConfig, path: &Path) -> Result<ExitCode> {
+    cfg.validate()?;
+    if !system::sysfs_available() {
+        bail!("/sys/bus/usb is missing");
+    }
+    if !system::is_root() {
+        bail!("client daemon must run as root");
+    }
+    if !system::ensure_module("vhci-hcd", cfg.modprobe)? {
+        bail!("vhci-hcd is not available");
+    }
+    println!("config ok: {}", path.display());
+    println!("control: {}", cfg.listen);
+    println!("web: {}", cfg.web_listen);
+    println!("auto_approve: {}", cfg.auto_approve);
+    println!("auto_attach: {}", cfg.auto_attach);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn client_status(cfg: &ClientConfig, json: bool) -> Result<ExitCode> {
+    let vhci = Vhci::ensure(Path::new("/sys"), cfg.modprobe)?;
+    let rows: Vec<VhciRow> = vhci
+        .ports()?
+        .into_iter()
+        .map(|port| {
+            let status = port.status_name().to_string();
+            VhciRow {
+                hub: port.hub,
+                port: port.port,
+                status,
+                speed: port.speed,
+                busid: port.busid,
+            }
+        })
+        .collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        let table: Vec<Vec<String>> = rows
+            .iter()
+            .map(|row| {
+                vec![
+                    row.hub.clone(),
+                    row.port.to_string(),
+                    row.status.clone(),
+                    format!("{:03}", row.speed),
+                    row.busid.clone(),
+                ]
+            })
+            .collect();
+        print_table(&["HUB", "PORT", "STATUS", "SPEED", "BUSID"], &table);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn server_check(path: &Path) -> Result<ExitCode> {
+    let (cfg, config_error) = match Config::load(path) {
+        Ok(cfg) => (Some(cfg), None),
+        Err(err) => (None, Some(err)),
+    };
+    let mut checks = doctor::run_checks(cfg.as_ref());
+    if let Some(err) = config_error {
+        checks.insert(
+            0,
+            doctor::Check {
+                level: Level::Fail,
+                name: "config",
+                detail: format!("{err:#}"),
+            },
+        );
+    }
+    for check in &checks {
+        let tag = match check.level {
+            Level::Ok => "OK  ",
+            Level::Warn => "WARN",
+            Level::Fail => "FAIL",
+        };
+        println!("[{tag}] {:<14} {}", check.name, check.detail);
+    }
+    Ok(if doctor::failed(&checks) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn server_devices(json: bool) -> Result<ExitCode> {
+    let sysfs = Sysfs::new();
+    let devices = sysfs.devices()?;
+    let rows: Vec<LocalRow> = devices
+        .iter()
+        .map(|d| LocalRow {
+            busid: d.device.busid.clone(),
+            vid_pid: d.vid_pid(),
+            speed: d.device.speed_name().to_string(),
+            driver: d.driver.clone(),
+            usbip_status: d.usbip_status.map(|_| d.status_name().to_string()),
+            product: d.product.clone(),
+            exported: d.is_exported(),
+            in_use: d.is_in_use(),
+            path: d.device.path.clone(),
+        })
+        .collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        let table: Vec<Vec<String>> = rows
+            .iter()
+            .map(|r| {
+                vec![
+                    r.busid.clone(),
+                    r.vid_pid.clone(),
+                    r.speed.clone(),
+                    r.driver.clone().unwrap_or_else(|| "-".into()),
+                    r.usbip_status.clone().unwrap_or_else(|| "-".into()),
+                    r.product.clone().unwrap_or_default(),
+                ]
+            })
+            .collect();
+        print_table(
+            &["BUSID", "VID:PID", "SPEED", "DRIVER", "USBIP", "PRODUCT"],
+            &table,
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_classic(command: Command) -> Result<ExitCode> {
+    match command {
         Command::List { remote, json } => {
             let endpoint = Endpoint::parse(&remote.host)?;
             let token = resolve_token(&remote)?;
@@ -326,6 +738,7 @@ fn real_main() -> Result<ExitCode> {
                 ExitCode::SUCCESS
             })
         }
+        _ => unreachable!("role commands are handled before run_classic"),
     }
 }
 

@@ -30,7 +30,7 @@ Ini juga arsitektur yang dipakai `usbipd`/`usbip` referensi; usbflow menggantika
 ## 2. Alur handshake
 
 ```
-Client (usbflow)                                   Server (usbflowd)
+Client (usbflow client)                            Server (usbflow server)
       │                                                   │
       │ TCP connect ─────────────────────────────────────►│
       │                                                   │  cek max_sessions
@@ -275,7 +275,7 @@ Ditulis atomik (`tmp` + `rename`, mode `0600`). Karena berada di `/run`, state h
 
 ## 10. Mode v2: node/client dan identitas port fisik
 
-Mode klasik (bagian 1–9) memilih **device** lewat busid saat import. Mode v2 memindahkan keputusan ke **port fisik** supaya device yang dicabut/colok atau berganti mode tetap tertangkap.
+Mode klasik (bagian 1–9) memilih **device** lewat busid saat import. Mode v2 memindahkan keputusan ke **port fisik** supaya device yang dicabut/colok atau berganti mode tetap tertangkap. Semua peran ada dalam satu binary `usbflow`: `usbflow node`, `usbflow client`, `usbflow both`, dan `usbflow server`.
 
 ### 10.1 Port sebagai unit ekspor
 
@@ -285,7 +285,7 @@ Port root hub selalu ada, bahkan saat kosong:
 /sys/bus/usb/devices/usb1/1-0:1.0/usb1-port3   -> busid 1-3
 ```
 
-`usbflow-node` meng-enumerasi direktori `usb<N>-port<M>` (butuh `-L`/canonicalize karena entri `/sys/bus/usb/devices` adalah symlink) dan menampilkan port kosong di dashboard. Saat user mencentang port:
+`usbflow node` meng-enumerasi direktori `usb<N>-port<M>` (butuh `-L`/canonicalize karena entri `/sys/bus/usb/devices` adalah symlink) dan menampilkan port kosong di dashboard. Saat user mencentang port:
 
 ```bash
 echo "add 1-3" > /sys/bus/usb/drivers/usbip-host/match_busid
