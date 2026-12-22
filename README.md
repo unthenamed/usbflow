@@ -100,6 +100,35 @@ sudo usbflow both -n /etc/usbflow/node.toml -c /etc/usbflow/client.toml
 
 Pastikan port web/kontrol tidak bentrok (default node web `8080` dan USB/IP `3240`, client kontrol `3241` dan web `8081`) dan `clients` di `node.toml` menunjuk endpoint kontrol client (mis. `127.0.0.1:3241` untuk loopback).
 
+### TUI (terminal)
+
+Selain dashboard web, ada TUI interaktif untuk memantau dan mengontrol node/client tanpa browser:
+
+```bash
+sudo usbflow tui                     # URL diambil dari web_listen di node.toml/client.toml
+usbflow tui --node-url http://127.0.0.1:8080 --client-url http://127.0.0.1:8081
+usbflow tui -n /path/node.toml -c /path/client.toml --refresh-ms 300
+```
+
+`usbflow tui` adalah **client HTTP** ke API dashboard yang sama (`GET /api/state`, `POST /api/ports`, `/api/clients`, `/api/nodes`, `/api/settings`). Jalankan daemon `usbflow node` / `usbflow client` / `usbflow both` seperti biasa; TUI tidak memerlukan root dan tidak menjalankan daemon sendiri. Kalau dashboard di-bind ke host lain, arahkan URL ke SSH tunnel atau IP VPN.
+
+| Layar / panel | Tombol | Aksi |
+|---|---|---|
+| Global | `1` / `2` | pindah layar Node / Client |
+| Global | `Tab` / `Shift-Tab` | pindah fokus panel |
+| Global | `↑` `↓` atau `j` `k` | pindah pilihan |
+| Global | `r` | segarkan sekarang (polling latar juga berjalan) |
+| Global | `t` | toggle `auto_approve` client |
+| Global | `?` | bantuan; `q` / `Ctrl-C` keluar |
+| Node · Port USB | `Space` / `Enter` | aktif/nonaktifkan ekspor port fisik |
+| Node · Client | `a` / `d` | tambah endpoint client / hapus endpoint terpilih |
+| Client · Node | `a` / `x` | setujui / tolak node |
+| Client · Node | `Space` / `e` | aktif/nonaktifkan node |
+| Client · Node | `d` | detach semua device milik node |
+| Client · Port | `Space` / `Enter` | aktif/nonaktifkan auto-attach port |
+
+Header menampilkan status koneksi ke daemon (`online`/`offline`). Kalau salah satu URL tidak dapat dihubungi, layar peran itu menampilkan error dan terus mencoba ulang; peran lain tetap bisa dipakai. Semua aksi dikirim ke daemon lewat API HTTP, jadi hasil akhirnya tetap diproses oleh daemon (termasuk pre-arm `match_busid` dan attach/detach vhci).
+
 ### Perilaku yang perlu diketahui
 
 - Node **tidak** melepas device saat client putus. Port tetap diekspor agar mode berikutnya bisa langsung diambil. Ini disengaja.
@@ -140,6 +169,7 @@ Rust menangani semuanya yang bisa dan layak ditangani di userspace: protokol USB
 - **Node daemon** (`usbflow node`): ekspor per port fisik, pre-arm `match_busid`, auto-klaim saat device muncul, dashboard web, multi-client.
 - **Client daemon** (`usbflow client`): kontrol listener, persetujuan node, multi-node, auto attach/reattach ke vhci, dashboard web.
 - **Mode gabungan** (`usbflow both`): menjalankan node dan client dalam satu proses; berhenti bersih jika salah satunya exit atau menerima signal.
+- **TUI** (`usbflow tui`): kontrol dan status node/client dari terminal, terhubung ke API dashboard dengan polling latar dan aksi asinkron.
 - **Protokol kontrol node↔client**: newline-delimited JSON di atas TCP, token yang sama dengan USB/IP, push state sehingga reattach tidak menunggu polling.
 - **Uevent netlink + polling fallback** untuk mendeteksi device baru secepat kernel memberi tahu.
 - **Deteksi vhci mati** dan attach ulang otomatis setelah node restart atau sesi USB/IP putus.
@@ -155,7 +185,7 @@ Rust menangani semuanya yang bisa dan layak ditangani di userspace: protokol USB
 - **JSON output** untuk `list`, `local`, `status`.
 - **`doctor` / `check`** dengan hint actionable (modul, root, token permission, port).
 - **systemd unit** dan contoh konfigurasi.
-- **44 test** (unit + integrasi TCP) — protokol, ACL, auth, parsing sysfs/vhci, kontrol node/client, client/server handshake.
+- **49 test** (unit + integrasi TCP) — protokol, ACL, auth, parsing sysfs/vhci, kontrol node/client, client/server handshake.
 
 ### Roadmap (belum ada)
 
@@ -214,6 +244,7 @@ Binary:
   - `usbflow node` — node daemon (port exporter)
   - `usbflow client` — client daemon (port consumer)
   - `usbflow both` — node + client dalam satu proses
+  - `usbflow tui` — TUI kontrol/status node & client
   - `usbflow server` — server USB/IP klasik (dulu `usbflowd`)
   - `usbflow list/attach/detach/status/local/bind/unbind/doctor` — CLI klasik
 
@@ -463,6 +494,7 @@ usbflow/
 │       │   ├── state.rs       # persistent state
 │       │   ├── sysfs.rs       # enumerasi USB dari sysfs
 │       │   ├── system.rs      # root/modprobe/sysfs helper
+│       │   ├── tui.rs         # TUI kontrol/status via API dashboard
 │       │   ├── vhci.rs        # parser status + attach/detach vhci
 │       │   └── bin/usbflow.rs  # satu binary: node/client/both/server + CLI
 │       └── tests/handshake.rs # integrasi TCP

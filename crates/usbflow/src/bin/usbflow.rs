@@ -73,6 +73,25 @@ enum Command {
         client_config: PathBuf,
     },
 
+    /// Interactive terminal UI for node/client status and control.
+    Tui {
+        /// Node dashboard URL (default: derived from the node config).
+        #[arg(long)]
+        node_url: Option<String>,
+        /// Client dashboard URL (default: derived from the client config).
+        #[arg(long)]
+        client_url: Option<String>,
+        /// Node configuration used to derive the dashboard URL.
+        #[arg(short = 'n', long = "node-config", default_value = DEFAULT_NODE_CONFIG)]
+        node_config: PathBuf,
+        /// Client configuration used to derive the dashboard URL.
+        #[arg(short = 'c', long = "client-config", default_value = DEFAULT_CLIENT_CONFIG)]
+        client_config: PathBuf,
+        /// Dashboard refresh interval in milliseconds.
+        #[arg(long, default_value_t = 500)]
+        refresh_ms: u64,
+    },
+
     /// Classic USB/IP server (formerly usbflowd).
     Server {
         /// Server configuration file.
@@ -302,6 +321,28 @@ fn real_main() -> Result<ExitCode> {
             client_config,
         } => {
             run_both(&node_config, &client_config, log_override)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Tui {
+            node_url,
+            client_url,
+            node_config,
+            client_config,
+            refresh_ms,
+        } => {
+            let node_url = match node_url {
+                Some(url) => url,
+                None => usbflow::tui::web_url_from_config(&node_config, "http://127.0.0.1:8080")?,
+            };
+            let client_url = match client_url {
+                Some(url) => url,
+                None => usbflow::tui::web_url_from_config(&client_config, "http://127.0.0.1:8081")?,
+            };
+            usbflow::tui::run(usbflow::tui::TuiOptions {
+                node_url,
+                client_url,
+                refresh: Duration::from_millis(refresh_ms.max(100)),
+            })?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Server { config, command } => match command.unwrap_or(ServerCommand::Run) {

@@ -1,0 +1,1959 @@
+//! Interactive terminal UI for the node and client daemons.
+//!
+//! The TUI is a thin client over the same local JSON APIs used by the web
+//! dashboards (`/api/state` and friends), so it can monitor and control the
+//! daemons from the local machine or through an SSH tunnel without needing any
+//! extra privileges.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use crossterm::cursor;
+use crossterm::event::{
+    self, Event as CrosstermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::{Frame, Terminal};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+
+use crate::control::PortState;
+
+const POLL_TIMEOUT: Duration = Duration::from_millis(1500);
+const POST_TIMEOUT: Duration = Duration::from_secs(5);
+const FLASH_SECS: u64 = 8;
+
+pub struct TuiOptions {
+    pub node_url: String,
+    pub client_url: String,
+    pub refresh: Duration,
+}
+
+/// Convert a configured `web_listen` address into a browsable URL.
+pub fn url_from_listen(listen: &str) -> String {
+    match listen.parse::<SocketAddr>() {
+        Ok(addr) => {
+            let host = match addr.ip() {
+                IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_string(),
+                IpAddr::V6(ip) if ip.is_unspecified() => "[::1]".to_string(),
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            };
+            format!("http://{host}:{}", addr.port())
+        }
+        Err(_) => {
+            let trimmed = listen.trim().trim_end_matches('/');
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                trimmed.to_string()
+            } else {
+                format!("http://{trimmed}")
+            }
+        }
+    }
+}
+
+/// Read only `web_listen` from a node/client config so the TUI can derive the
+/// dashboard URL without requiring the token file to be readable.
+pub fn web_url_from_config(path: &Path, default_url: &str) -> Result<String> {
+    if !path.exists() {
+        return Ok(default_url.to_string());
+    }
+    #[derive(Deserialize, Default)]
+    struct WebOnly {
+        #[serde(default)]
+        web_listen: Option<String>,
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("cannot read config {}", path.display()))?;
+    let parsed: WebOnly =
+        toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
+    Ok(parsed
+        .web_listen
+        .as_deref()
+        .map(url_from_listen)
+        .unwrap_or_else(|| default_url.to_string()))
+}
+
+#[derive(Clone, Debug)]
+struct HttpEndpoint {
+    url: String,
+    host: String,
+    port: u16,
+    base_path: String,
+}
+
+impl HttpEndpoint {
+    fn parse(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            bail!("URL is empty");
+        }
+        let rest = if let Some(idx) = trimmed.find("://") {
+            let scheme = &trimmed[..idx];
+            if !scheme.eq_ignore_ascii_case("http") {
+                bail!("only http:// URLs are supported (use an SSH tunnel for HTTPS)");
+            }
+            &trimmed[idx + 3..]
+        } else {
+            trimmed
+        };
+        let (authority, base_path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/').to_string()),
+            None => (rest, String::new()),
+        };
+        if authority.is_empty() {
+            bail!("URL has no host: {input:?}");
+        }
+        let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+            let end = after_open
+                .find(']')
+                .with_context(|| format!("missing ']' in IPv6 URL {input:?}"))?;
+            let host = &after_open[..end];
+            let rest = &after_open[end + 1..];
+            let port = if let Some(port) = rest.strip_prefix(':') {
+                parse_port(port)?
+            } else if rest.is_empty() {
+                80
+            } else {
+                bail!("invalid URL authority {authority:?}");
+            };
+            (host.to_string(), port)
+        } else if let Some((host, port)) = authority.rsplit_once(':') {
+            if host.contains(':') {
+                bail!("IPv6 addresses must be wrapped in brackets: {input:?}");
+            }
+            if host.is_empty() {
+                bail!("URL has no host: {input:?}");
+            }
+            (host.to_string(), parse_port(port)?)
+        } else {
+            (authority.to_string(), 80)
+        };
+        Ok(Self {
+            url: format!("http://{authority}{base_path}"),
+            host,
+            port,
+            base_path,
+        })
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let addrs: Vec<SocketAddr> = (self.host.as_str(), self.port)
+            .to_socket_addrs()
+            .with_context(|| format!("cannot resolve {}", self.url))?
+            .collect();
+        let mut stream = None;
+        let mut last_error = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(conn) => {
+                    stream = Some(conn);
+                    break;
+                }
+                Err(err) => last_error = Some(err),
+            }
+        }
+        let mut stream = stream.ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot connect to {}: {}",
+                self.url,
+                last_error
+                    .map(|err| err.to_string())
+                    .unwrap_or_else(|| "no address".into())
+            )
+        })?;
+        stream.set_read_timeout(Some(timeout)).ok();
+        stream.set_write_timeout(Some(timeout)).ok();
+
+        let payload = match body {
+            Some(value) => Some(serde_json::to_vec(value)?),
+            None => None,
+        };
+        let target = format!("{}{}", self.base_path, path);
+        let host_header = if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        };
+        let mut head = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\n"
+        );
+        if let Some(bytes) = &payload {
+            head.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                bytes.len()
+            ));
+        }
+        head.push_str("\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .with_context(|| format!("writing request to {}", self.url))?;
+        if let Some(bytes) = &payload {
+            stream
+                .write_all(bytes)
+                .with_context(|| format!("writing request body to {}", self.url))?;
+        }
+        stream.flush().ok();
+
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .with_context(|| format!("reading response from {}", self.url))?;
+        parse_http_response(&raw, &self.url)
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let body = self.request("GET", path, None, POLL_TIMEOUT)?;
+        serde_json::from_slice(&body)
+            .with_context(|| format!("invalid JSON from {}{}", self.url, path))
+    }
+
+    fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<()> {
+        self.request("POST", path, Some(body), POST_TIMEOUT)?;
+        Ok(())
+    }
+}
+
+fn parse_port(port: &str) -> Result<u16> {
+    let port: u16 = port
+        .parse()
+        .with_context(|| format!("invalid port {port:?}"))?;
+    if port == 0 {
+        bail!("port must be greater than zero");
+    }
+    Ok(port)
+}
+
+fn parse_http_response(raw: &[u8], url: &str) -> Result<Vec<u8>> {
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .with_context(|| format!("malformed HTTP response from {url}"))?;
+    let head = std::str::from_utf8(&raw[..split]).context("HTTP headers are not UTF-8")?;
+    let status_line = head.lines().next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .with_context(|| format!("invalid HTTP status from {url}: {status_line:?}"))?;
+    let body = &raw[split + 4..];
+    if !(200..300).contains(&status) {
+        let message = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(|error| error.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| String::from_utf8_lossy(body).trim().to_string());
+        bail!("HTTP {status} from {url}: {message}");
+    }
+    Ok(body.to_vec())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct NodeSnapshot {
+    node: NodeMeta,
+    ports: Vec<PortState>,
+    clients: Vec<NodeClient>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct NodeMeta {
+    node_id: String,
+    name: String,
+    version: String,
+    usbip_listen: String,
+    #[serde(default)]
+    advertise: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct NodeClient {
+    endpoint: String,
+    status: String,
+    #[serde(default)]
+    message: Option<String>,
+    connected: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ClientSnapshot {
+    auto_approve: bool,
+    nodes: Vec<ClientNode>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ClientNode {
+    node_id: String,
+    name: String,
+    peer: String,
+    connected: bool,
+    status: String,
+    enabled: bool,
+    last_seen_secs: u64,
+    ports: Vec<ClientPort>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ClientPort {
+    #[serde(flatten)]
+    port: PortState,
+    client_enabled: bool,
+    attachment: Option<ClientAttachment>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ClientAttachment {
+    vhci_port: u32,
+    status: String,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    vid_pid: String,
+}
+
+struct Remote<T> {
+    data: Option<T>,
+    error: Option<String>,
+}
+
+impl<T> Default for Remote<T> {
+    fn default() -> Self {
+        Self {
+            data: None,
+            error: None,
+        }
+    }
+}
+
+enum Event {
+    Node(Result<NodeSnapshot, String>),
+    Client(Result<ClientSnapshot, String>),
+    Action(Result<String, String>),
+}
+
+struct ActionRequest {
+    endpoint: HttpEndpoint,
+    path: &'static str,
+    body: serde_json::Value,
+    error_label: String,
+    success: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Node,
+    Client,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodePanel {
+    Ports,
+    Clients,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientPanel {
+    Nodes,
+    Ports,
+}
+
+struct InputState {
+    prompt: &'static str,
+    value: String,
+}
+
+struct Flash {
+    text: String,
+    error: bool,
+    expires_at: Instant,
+}
+
+struct App {
+    node_endpoint: HttpEndpoint,
+    client_endpoint: HttpEndpoint,
+    node: Remote<NodeSnapshot>,
+    client: Remote<ClientSnapshot>,
+    screen: Screen,
+    node_panel: NodePanel,
+    client_panel: ClientPanel,
+    node_port_sel: usize,
+    node_client_sel: usize,
+    client_node_sel: usize,
+    client_port_sel: usize,
+    input: Option<InputState>,
+    help: bool,
+    flash: Option<Flash>,
+}
+
+impl App {
+    fn new(node_endpoint: HttpEndpoint, client_endpoint: HttpEndpoint) -> Self {
+        Self {
+            node_endpoint,
+            client_endpoint,
+            node: Remote::default(),
+            client: Remote::default(),
+            screen: Screen::Node,
+            node_panel: NodePanel::Ports,
+            client_panel: ClientPanel::Nodes,
+            node_port_sel: 0,
+            node_client_sel: 0,
+            client_node_sel: 0,
+            client_port_sel: 0,
+            input: None,
+            help: false,
+            flash: None,
+        }
+    }
+
+    fn apply_event(&mut self, event: Event) {
+        match event {
+            Event::Node(Ok(snapshot)) => {
+                self.node.data = Some(snapshot);
+                self.node.error = None;
+                self.clamp_selections();
+            }
+            Event::Node(Err(err)) => self.node.error = Some(err),
+            Event::Client(Ok(snapshot)) => {
+                self.client.data = Some(snapshot);
+                self.client.error = None;
+                self.clamp_selections();
+            }
+            Event::Client(Err(err)) => self.client.error = Some(err),
+            Event::Action(Ok(message)) => self.set_flash(message, false),
+            Event::Action(Err(message)) => self.set_flash(message, true),
+        }
+    }
+
+    fn set_flash(&mut self, text: impl Into<String>, error: bool) {
+        self.flash = Some(Flash {
+            text: text.into(),
+            error,
+            expires_at: Instant::now() + Duration::from_secs(FLASH_SECS),
+        });
+    }
+
+    fn active_flash(&self) -> Option<&Flash> {
+        self.flash
+            .as_ref()
+            .filter(|flash| flash.expires_at > Instant::now())
+    }
+
+    fn clamp_selections(&mut self) {
+        let ports = self.node.data.as_ref().map_or(0, |node| node.ports.len());
+        self.node_port_sel = clamp_index(self.node_port_sel, ports);
+        let clients = self.node.data.as_ref().map_or(0, |node| node.clients.len());
+        self.node_client_sel = clamp_index(self.node_client_sel, clients);
+
+        let nodes = self.client.data.as_ref().map_or(0, |c| c.nodes.len());
+        self.client_node_sel = clamp_index(self.client_node_sel, nodes);
+        let client_ports = self
+            .client
+            .data
+            .as_ref()
+            .and_then(|c| c.nodes.get(self.client_node_sel))
+            .map_or(0, |node| node.ports.len());
+        self.client_port_sel = clamp_index(self.client_port_sel, client_ports);
+    }
+
+    fn dispatch(&mut self, tx: &Sender<ActionRequest>, request: ActionRequest) {
+        if tx.send(request).is_err() {
+            self.set_flash("worker aksi berhenti", true);
+        }
+    }
+
+    fn handle_key(
+        &mut self,
+        key: KeyEvent,
+        action_tx: &Sender<ActionRequest>,
+        force_node: &AtomicBool,
+        force_client: &AtomicBool,
+    ) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Char('c') && ctrl {
+            return true;
+        }
+
+        if self.help {
+            self.help = false;
+            return false;
+        }
+
+        if self.input.is_some() {
+            match key.code {
+                KeyCode::Esc => self.input = None,
+                KeyCode::Enter => {
+                    if let Some(input) = self.input.take() {
+                        self.submit_input(input, action_tx);
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(input) = &mut self.input {
+                        input.value.pop();
+                    }
+                }
+                KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                    if let Some(input) = &mut self.input {
+                        if input.value.len() < 256 {
+                            input.value.push(ch);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        let code = key.code;
+        if code == KeyCode::Char('q') {
+            return true;
+        }
+        match code {
+            KeyCode::Char('?') => {
+                self.help = true;
+                return false;
+            }
+            KeyCode::Char('1') => {
+                self.screen = Screen::Node;
+                return false;
+            }
+            KeyCode::Char('2') => {
+                self.screen = Screen::Client;
+                return false;
+            }
+            KeyCode::Char('r') => {
+                force_node.store(true, Ordering::Relaxed);
+                force_client.store(true, Ordering::Relaxed);
+                return false;
+            }
+            KeyCode::Char('t') => {
+                self.toggle_auto_approve(action_tx);
+                return false;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                match self.screen {
+                    Screen::Node => {
+                        self.node_panel = match self.node_panel {
+                            NodePanel::Ports => NodePanel::Clients,
+                            NodePanel::Clients => NodePanel::Ports,
+                        };
+                    }
+                    Screen::Client => {
+                        self.client_panel = match self.client_panel {
+                            ClientPanel::Nodes => ClientPanel::Ports,
+                            ClientPanel::Ports => ClientPanel::Nodes,
+                        };
+                    }
+                }
+                return false;
+            }
+            _ => {}
+        }
+
+        match self.screen {
+            Screen::Node => self.handle_node_key(code, action_tx),
+            Screen::Client => self.handle_client_key(code, action_tx),
+        }
+        false
+    }
+
+    fn submit_input(&mut self, input: InputState, action_tx: &Sender<ActionRequest>) {
+        let value = input.value.trim().to_string();
+        if value.is_empty() {
+            self.set_flash("endpoint tidak boleh kosong", true);
+            return;
+        }
+        if let Err(err) = crate::client::Endpoint::parse(&value) {
+            self.set_flash(format!("endpoint tidak valid: {err:#}"), true);
+            return;
+        }
+        let request = ActionRequest {
+            endpoint: self.node_endpoint.clone(),
+            path: "/api/clients",
+            body: serde_json::json!({ "action": "add", "endpoint": value }),
+            error_label: "tambah client".into(),
+            success: format!("client {value} ditambahkan"),
+        };
+        self.dispatch(action_tx, request);
+    }
+
+    fn toggle_auto_approve(&mut self, action_tx: &Sender<ActionRequest>) {
+        let Some(client) = &self.client.data else {
+            self.set_flash("data client belum tersedia", true);
+            return;
+        };
+        let enabled = !client.auto_approve;
+        let request = ActionRequest {
+            endpoint: self.client_endpoint.clone(),
+            path: "/api/settings",
+            body: serde_json::json!({ "auto_approve": enabled }),
+            error_label: "ubah auto-approve".into(),
+            success: format!(
+                "auto-approve {}",
+                if enabled {
+                    "diaktifkan"
+                } else {
+                    "dinonaktifkan"
+                }
+            ),
+        };
+        self.dispatch(action_tx, request);
+    }
+
+    fn handle_node_key(&mut self, code: KeyCode, action_tx: &Sender<ActionRequest>) {
+        match self.node_panel {
+            NodePanel::Ports => {
+                let len = self.node.data.as_ref().map_or(0, |node| node.ports.len());
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.node_port_sel = move_selection(self.node_port_sel, len, -1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.node_port_sel = move_selection(self.node_port_sel, len, 1);
+                    }
+                    KeyCode::Home => self.node_port_sel = 0,
+                    KeyCode::End => self.node_port_sel = len.saturating_sub(1),
+                    KeyCode::Char(' ') | KeyCode::Enter => {
+                        let Some(port) = self
+                            .node
+                            .data
+                            .as_ref()
+                            .and_then(|node| node.ports.get(self.node_port_sel))
+                        else {
+                            self.set_flash("tidak ada port terpilih", true);
+                            return;
+                        };
+                        let busid = port.busid.clone();
+                        let enabled = !port.enabled;
+                        let request = ActionRequest {
+                            endpoint: self.node_endpoint.clone(),
+                            path: "/api/ports",
+                            body: serde_json::json!({ "busid": busid, "enabled": enabled }),
+                            error_label: format!("ubah port {busid}"),
+                            success: format!(
+                                "port {busid} {}",
+                                if enabled {
+                                    "diaktifkan"
+                                } else {
+                                    "dinonaktifkan"
+                                }
+                            ),
+                        };
+                        self.dispatch(action_tx, request);
+                    }
+                    _ => {}
+                }
+            }
+            NodePanel::Clients => {
+                let len = self.node.data.as_ref().map_or(0, |node| node.clients.len());
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.node_client_sel = move_selection(self.node_client_sel, len, -1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.node_client_sel = move_selection(self.node_client_sel, len, 1);
+                    }
+                    KeyCode::Home => self.node_client_sel = 0,
+                    KeyCode::End => self.node_client_sel = len.saturating_sub(1),
+                    KeyCode::Char('a') => {
+                        self.input = Some(InputState {
+                            prompt: "Endpoint client (host:port), mis. 10.8.0.2:3241",
+                            value: String::new(),
+                        });
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete => {
+                        let Some(client) = self
+                            .node
+                            .data
+                            .as_ref()
+                            .and_then(|node| node.clients.get(self.node_client_sel))
+                        else {
+                            self.set_flash("tidak ada client terpilih", true);
+                            return;
+                        };
+                        let endpoint = client.endpoint.clone();
+                        let request = ActionRequest {
+                            endpoint: self.node_endpoint.clone(),
+                            path: "/api/clients",
+                            body: serde_json::json!({
+                                "action": "remove",
+                                "endpoint": endpoint,
+                            }),
+                            error_label: format!("hapus client {endpoint}"),
+                            success: format!("client {endpoint} dihapus"),
+                        };
+                        self.dispatch(action_tx, request);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn handle_client_key(&mut self, code: KeyCode, action_tx: &Sender<ActionRequest>) {
+        match self.client_panel {
+            ClientPanel::Nodes => {
+                let len = self.client.data.as_ref().map_or(0, |c| c.nodes.len());
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        let next = move_selection(self.client_node_sel, len, -1);
+                        if next != self.client_node_sel {
+                            self.client_node_sel = next;
+                            self.client_port_sel = 0;
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let next = move_selection(self.client_node_sel, len, 1);
+                        if next != self.client_node_sel {
+                            self.client_node_sel = next;
+                            self.client_port_sel = 0;
+                        }
+                    }
+                    KeyCode::Home => {
+                        self.client_node_sel = 0;
+                        self.client_port_sel = 0;
+                    }
+                    KeyCode::End => {
+                        self.client_node_sel = len.saturating_sub(1);
+                        self.client_port_sel = 0;
+                    }
+                    KeyCode::Char('a') => {
+                        self.node_action(action_tx, "approve", "node disetujui");
+                    }
+                    KeyCode::Char('x') => {
+                        self.node_action(action_tx, "reject", "node ditolak");
+                    }
+                    KeyCode::Char(' ') | KeyCode::Char('e') => {
+                        let Some(node) = self.selected_client_node() else {
+                            self.set_flash("tidak ada node terpilih", true);
+                            return;
+                        };
+                        let (action, label) = if node.enabled {
+                            ("disable", "nonaktifkan")
+                        } else {
+                            ("enable", "aktifkan")
+                        };
+                        self.node_action(action_tx, action, label);
+                    }
+                    KeyCode::Char('d') => {
+                        self.node_action(action_tx, "detach", "detach semua device");
+                    }
+                    _ => {}
+                }
+            }
+            ClientPanel::Ports => {
+                let len = self
+                    .client
+                    .data
+                    .as_ref()
+                    .and_then(|c| c.nodes.get(self.client_node_sel))
+                    .map_or(0, |node| node.ports.len());
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.client_port_sel = move_selection(self.client_port_sel, len, -1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.client_port_sel = move_selection(self.client_port_sel, len, 1);
+                    }
+                    KeyCode::Home => self.client_port_sel = 0,
+                    KeyCode::End => self.client_port_sel = len.saturating_sub(1),
+                    KeyCode::Char(' ') | KeyCode::Enter => {
+                        let Some(node) = self.selected_client_node() else {
+                            self.set_flash("tidak ada node terpilih", true);
+                            return;
+                        };
+                        let Some(port) = node.ports.get(self.client_port_sel) else {
+                            self.set_flash("tidak ada port terpilih", true);
+                            return;
+                        };
+                        let node_id = node.node_id.clone();
+                        let busid = port.port.busid.clone();
+                        let enabled = !port.client_enabled;
+                        let request = ActionRequest {
+                            endpoint: self.client_endpoint.clone(),
+                            path: "/api/ports",
+                            body: serde_json::json!({
+                                "node_id": node_id,
+                                "busid": busid,
+                                "enabled": enabled,
+                            }),
+                            error_label: format!("ubah port {node_id}/{busid}"),
+                            success: format!(
+                                "port {busid} {}",
+                                if enabled {
+                                    "di-attach (on)"
+                                } else {
+                                    "di-detach (off)"
+                                }
+                            ),
+                        };
+                        self.dispatch(action_tx, request);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn selected_client_node(&self) -> Option<&ClientNode> {
+        self.client
+            .data
+            .as_ref()
+            .and_then(|client| client.nodes.get(self.client_node_sel))
+    }
+
+    fn node_action(&mut self, tx: &Sender<ActionRequest>, action: &str, label: &str) {
+        let Some(node) = self.selected_client_node() else {
+            self.set_flash("tidak ada node terpilih", true);
+            return;
+        };
+        let node_id = node.node_id.clone();
+        let request = ActionRequest {
+            endpoint: self.client_endpoint.clone(),
+            path: "/api/nodes",
+            body: serde_json::json!({ "node_id": node_id, "action": action }),
+            error_label: format!("{label} {node_id}"),
+            success: format!("{label}: {node_id}"),
+        };
+        self.dispatch(tx, request);
+    }
+}
+
+fn clamp_index(selection: usize, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        selection.min(len - 1)
+    }
+}
+
+fn move_selection(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let next = current as isize + delta;
+    next.clamp(0, len as isize - 1) as usize
+}
+
+fn spawn_poller<T, F>(
+    endpoint: HttpEndpoint,
+    tx: Sender<Event>,
+    force: Arc<AtomicBool>,
+    refresh: Duration,
+    make_event: F,
+) -> Result<()>
+where
+    T: DeserializeOwned + Send + 'static,
+    F: Fn(Result<T, String>) -> Event + Send + 'static,
+{
+    thread::Builder::new()
+        .name("usbflow-tui-poll".into())
+        .spawn(move || loop {
+            let result = endpoint
+                .get_json::<T>("/api/state")
+                .map_err(|err| format!("{err:#}"));
+            if tx.send(make_event(result)).is_err() {
+                break;
+            }
+            let started = Instant::now();
+            loop {
+                if force.swap(false, Ordering::Relaxed) {
+                    break;
+                }
+                if started.elapsed() >= refresh {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        })
+        .context("cannot spawn TUI poller")?;
+    Ok(())
+}
+
+fn spawn_action_worker(rx: Receiver<ActionRequest>, tx: Sender<Event>) -> Result<()> {
+    thread::Builder::new()
+        .name("usbflow-tui-action".into())
+        .spawn(move || {
+            while let Ok(request) = rx.recv() {
+                let result = request
+                    .endpoint
+                    .post_json(request.path, &request.body)
+                    .map(|()| request.success)
+                    .map_err(|err| format!("{}: {err:#}", request.error_label));
+                if tx.send(Event::Action(result)).is_err() {
+                    break;
+                }
+            }
+        })
+        .context("cannot spawn TUI action worker")?;
+    Ok(())
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+    }
+}
+
+pub fn run(options: TuiOptions) -> Result<()> {
+    let node_endpoint = HttpEndpoint::parse(&options.node_url)
+        .with_context(|| format!("invalid node dashboard URL {:?}", options.node_url))?;
+    let client_endpoint = HttpEndpoint::parse(&options.client_url)
+        .with_context(|| format!("invalid client dashboard URL {:?}", options.client_url))?;
+
+    enable_raw_mode().context("cannot enable terminal raw mode")?;
+    if let Err(err) = execute!(io::stdout(), EnterAlternateScreen, cursor::Hide) {
+        let _ = disable_raw_mode();
+        return Err(err).context("cannot enter alternate screen");
+    }
+    let _terminal_guard = TerminalGuard;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    terminal.clear()?;
+
+    let (event_tx, event_rx) = mpsc::channel();
+    let (action_tx, action_rx) = mpsc::channel();
+    let force_node = Arc::new(AtomicBool::new(false));
+    let force_client = Arc::new(AtomicBool::new(false));
+
+    spawn_poller(
+        node_endpoint.clone(),
+        event_tx.clone(),
+        Arc::clone(&force_node),
+        options.refresh,
+        Event::Node,
+    )?;
+    spawn_poller(
+        client_endpoint.clone(),
+        event_tx.clone(),
+        Arc::clone(&force_client),
+        options.refresh,
+        Event::Client,
+    )?;
+    spawn_action_worker(action_rx, event_tx)?;
+
+    let mut app = App::new(node_endpoint, client_endpoint);
+    loop {
+        while let Ok(event) = event_rx.try_recv() {
+            let was_action = matches!(event, Event::Action(_));
+            app.apply_event(event);
+            if was_action {
+                force_node.store(true, Ordering::Relaxed);
+                force_client.store(true, Ordering::Relaxed);
+            }
+        }
+        terminal.draw(|frame| draw(frame, &app))?;
+
+        if event::poll(Duration::from_millis(100))? {
+            if let CrosstermEvent::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press
+                    && app.handle_key(key, &action_tx, &force_node, &force_client)
+                {
+                    break;
+                }
+            }
+        }
+    }
+    drop(terminal);
+    Ok(())
+}
+
+fn muted() -> Style {
+    Style::default().fg(Color::DarkGray)
+}
+
+fn highlight_style(focused: bool) -> Style {
+    let style = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+    if focused {
+        style.bg(Color::Blue)
+    } else {
+        style.bg(Color::DarkGray)
+    }
+}
+
+fn border_style(focused: bool) -> Style {
+    if focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        muted()
+    }
+}
+
+fn yes_style(value: bool) -> Style {
+    if value {
+        Style::default().fg(Color::Green)
+    } else {
+        muted()
+    }
+}
+
+fn status_style(status: &str) -> Style {
+    match status {
+        "approved" | "attached" | "connected" => Style::default().fg(Color::Green),
+        "pending" | "connecting" | "busy" => Style::default().fg(Color::Yellow),
+        "rejected" | "error" => Style::default().fg(Color::Red),
+        _ => muted(),
+    }
+}
+
+fn connection_badge<T>(remote: &Remote<T>) -> (&'static str, Style) {
+    if remote.error.is_some() {
+        (
+            "offline",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )
+    } else if remote.data.is_some() {
+        (
+            "online",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        ("connecting", Style::default().fg(Color::Yellow))
+    }
+}
+
+fn draw(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    if area.width < 40 || area.height < 12 {
+        let text =
+            "Terminal terlalu kecil untuk usbflow TUI (minimal 40x12). Tekan q untuk keluar.";
+        frame.render_widget(
+            Paragraph::new(text)
+                .style(Style::default().fg(Color::Yellow))
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
+    let header = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: 1,
+    };
+    let body = Rect {
+        x: area.x,
+        y: area.y + 1,
+        width: area.width,
+        height: area.height.saturating_sub(1),
+    };
+    render_header(frame, header, app);
+    match app.screen {
+        Screen::Node => render_node_screen(frame, body, app),
+        Screen::Client => render_client_screen(frame, body, app),
+    }
+    if app.help {
+        render_help(frame, area);
+    }
+    if let Some(input) = &app.input {
+        render_input(frame, area, input);
+    }
+}
+
+fn render_header(frame: &mut Frame, area: Rect, app: &App) {
+    let tab = |label: &'static str, active: bool| {
+        if active {
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(label, Style::default().fg(Color::Gray))
+        }
+    };
+    let (node_text, node_style) = connection_badge(&app.node);
+    let (client_text, client_style) = connection_badge(&app.client);
+    let line = Line::from(vec![
+        Span::styled(
+            " usbflow ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        tab("[1] Node", app.screen == Screen::Node),
+        Span::raw(" "),
+        tab("[2] Client", app.screen == Screen::Client),
+        Span::raw("  │  "),
+        Span::styled("node: ", muted()),
+        Span::styled(node_text, node_style),
+        Span::raw("  "),
+        Span::styled("client: ", muted()),
+        Span::styled(client_text, client_style),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_node_screen(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(snapshot) = &app.node.data else {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(4),
+            Constraint::Length(2),
+        ])
+        .split(area);
+        render_summary_line(
+            frame,
+            chunks[0],
+            format!("node  {}", app.node_endpoint.url),
+            app.node.error.as_deref(),
+        );
+        render_unavailable(
+            frame,
+            chunks[1],
+            "Node",
+            &app.node_endpoint.url,
+            app.node.error.as_deref(),
+        );
+        render_footer(frame, chunks[2], app);
+        return;
+    };
+
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(6),
+        Constraint::Length(1),
+        Constraint::Length(6),
+        Constraint::Length(2),
+    ])
+    .split(area);
+
+    let advertise = snapshot
+        .node
+        .advertise
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| format!("  advertise={value}"))
+        .unwrap_or_default();
+    render_summary_line(
+        frame,
+        chunks[0],
+        format!(
+            "node  {} ({})  v{}  usbip={}{}",
+            snapshot.node.name,
+            snapshot.node.node_id,
+            snapshot.node.version,
+            snapshot.node.usbip_listen,
+            advertise
+        ),
+        app.node.error.as_deref(),
+    );
+    render_node_ports(frame, chunks[1], app, snapshot);
+    render_node_detail(frame, chunks[2], app, snapshot);
+    render_node_clients(frame, chunks[3], app, snapshot);
+    render_footer(frame, chunks[4], app);
+}
+
+fn render_summary_line(frame: &mut Frame, area: Rect, text: String, error: Option<&str>) {
+    let mut spans = vec![Span::raw(text)];
+    if let Some(err) = error {
+        spans.push(Span::styled(
+            format!("  ! {err}"),
+            Style::default().fg(Color::Red),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_node_ports(frame: &mut Frame, area: Rect, app: &App, snapshot: &NodeSnapshot) {
+    let focused = app.node_panel == NodePanel::Ports;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style(focused))
+        .title(format!(" Port USB ({}) ", snapshot.ports.len()));
+    if snapshot.ports.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Tidak ada port USB fisik terdeteksi.")
+                .style(muted())
+                .block(block),
+            area,
+        );
+        return;
+    }
+    let header = Row::new(vec![
+        "ON", "BUSID", "PRS", "EXP", "USE", "VID:PID", "SPEED", "PRODUCT",
+    ])
+    .style(muted().add_modifier(Modifier::BOLD));
+    let rows: Vec<Row> = snapshot
+        .ports
+        .iter()
+        .map(|port| {
+            let device = port.device.as_ref();
+            let mut product = device
+                .and_then(|dev| dev.product.clone())
+                .unwrap_or_else(|| {
+                    if port.is_hub {
+                        "(hub)".into()
+                    } else {
+                        "-".into()
+                    }
+                });
+            if port.error.is_some() {
+                product.push_str(" !");
+            }
+            Row::new(vec![
+                Cell::from(if port.enabled { "on" } else { "off" }).style(yes_style(port.enabled)),
+                Cell::from(port.busid.clone()).style(if port.error.is_some() {
+                    Style::default().fg(Color::Red)
+                } else {
+                    Style::default()
+                }),
+                Cell::from(if port.present { "yes" } else { "-" }).style(yes_style(port.present)),
+                Cell::from(if port.exported { "yes" } else { "-" }).style(yes_style(port.exported)),
+                Cell::from(if port.in_use { "yes" } else { "-" }).style(yes_style(port.in_use)),
+                Cell::from(
+                    device
+                        .map(|dev| dev.vid_pid.clone())
+                        .unwrap_or_else(|| "-".into()),
+                ),
+                Cell::from(
+                    device
+                        .map(|dev| dev.speed.clone())
+                        .unwrap_or_else(|| "-".into()),
+                ),
+                Cell::from(product),
+            ])
+        })
+        .collect();
+    let widths = [
+        Constraint::Length(3),
+        Constraint::Length(8),
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(9),
+        Constraint::Length(7),
+        Constraint::Min(8),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(block)
+        .column_spacing(1)
+        .row_highlight_style(highlight_style(focused));
+    let mut state = TableState::default();
+    state.select(Some(app.node_port_sel));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+fn render_node_detail(frame: &mut Frame, area: Rect, app: &App, snapshot: &NodeSnapshot) {
+    let Some(port) = snapshot.ports.get(app.node_port_sel) else {
+        return;
+    };
+    let mut spans = vec![Span::styled(
+        format!(" {} ", port.busid),
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if let Some(device) = &port.device {
+        spans.push(Span::raw(format!(
+            " {} {}",
+            device.vid_pid,
+            device.product.as_deref().unwrap_or("")
+        )));
+        if let Some(serial) = device.serial.as_deref().filter(|value| !value.is_empty()) {
+            spans.push(Span::styled(format!("  serial={serial}"), muted()));
+        }
+        spans.push(Span::styled(
+            format!(
+                "  bus {} dev {} iface {}",
+                device.busnum, device.devnum, device.interfaces
+            ),
+            muted(),
+        ));
+    } else {
+        spans.push(Span::styled(" (port kosong)", muted()));
+    }
+    if port.is_hub {
+        spans.push(Span::styled("  [hub]", muted()));
+    }
+    if let Some(error) = &port.error {
+        spans.push(Span::styled(
+            format!("  error: {error}"),
+            Style::default().fg(Color::Red),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_node_clients(frame: &mut Frame, area: Rect, app: &App, snapshot: &NodeSnapshot) {
+    let focused = app.node_panel == NodePanel::Clients;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style(focused))
+        .title(format!(" Client control ({}) ", snapshot.clients.len()));
+    if snapshot.clients.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Belum ada client. Tekan a untuk menambah endpoint control.")
+                .style(muted())
+                .block(block),
+            area,
+        );
+        return;
+    }
+    let header = Row::new(vec!["ENDPOINT", "STATUS", "LINK", "MESSAGE"])
+        .style(muted().add_modifier(Modifier::BOLD));
+    let rows: Vec<Row> = snapshot
+        .clients
+        .iter()
+        .map(|client| {
+            Row::new(vec![
+                Cell::from(client.endpoint.clone()),
+                Cell::from(client.status.clone()).style(status_style(&client.status)),
+                Cell::from(if client.connected { "yes" } else { "no" })
+                    .style(yes_style(client.connected)),
+                Cell::from(client.message.clone().unwrap_or_default()).style(muted()),
+            ])
+        })
+        .collect();
+    let widths = [
+        Constraint::Length(26),
+        Constraint::Length(10),
+        Constraint::Length(5),
+        Constraint::Min(10),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(block)
+        .column_spacing(1)
+        .row_highlight_style(highlight_style(focused));
+    let mut state = TableState::default();
+    state.select(Some(app.node_client_sel));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+fn render_client_screen(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(snapshot) = &app.client.data else {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(4),
+            Constraint::Length(2),
+        ])
+        .split(area);
+        render_summary_line(
+            frame,
+            chunks[0],
+            format!("client  {}", app.client_endpoint.url),
+            app.client.error.as_deref(),
+        );
+        render_unavailable(
+            frame,
+            chunks[1],
+            "Client",
+            &app.client_endpoint.url,
+            app.client.error.as_deref(),
+        );
+        render_footer(frame, chunks[2], app);
+        return;
+    };
+
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(7),
+        Constraint::Min(6),
+        Constraint::Length(1),
+        Constraint::Length(2),
+    ])
+    .split(area);
+
+    let online = snapshot.nodes.iter().filter(|node| node.connected).count();
+    render_summary_line(
+        frame,
+        chunks[0],
+        format!(
+            "client  auto-approve={}  node={} (online {})",
+            if snapshot.auto_approve { "on" } else { "off" },
+            snapshot.nodes.len(),
+            online
+        ),
+        app.client.error.as_deref(),
+    );
+    render_client_nodes(frame, chunks[1], app, snapshot);
+    render_client_ports(frame, chunks[2], app, snapshot);
+    render_client_detail(frame, chunks[3], app, snapshot);
+    render_footer(frame, chunks[4], app);
+}
+
+fn render_client_nodes(frame: &mut Frame, area: Rect, app: &App, snapshot: &ClientSnapshot) {
+    let focused = app.client_panel == ClientPanel::Nodes;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style(focused))
+        .title(format!(" Node ({}) ", snapshot.nodes.len()));
+    if snapshot.nodes.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                "Belum ada node terhubung. Node harus mendial endpoint control client ini.",
+            )
+            .style(muted())
+            .block(block),
+            area,
+        );
+        return;
+    }
+    let header =
+        Row::new(vec!["STATUS", "ON", "NODE", "PEER"]).style(muted().add_modifier(Modifier::BOLD));
+    let rows: Vec<Row> = snapshot
+        .nodes
+        .iter()
+        .map(|node| {
+            let name = if node.name == node.node_id {
+                node.node_id.clone()
+            } else {
+                format!("{} ({})", node.name, node.node_id)
+            };
+            Row::new(vec![
+                Cell::from(node.status.clone()).style(status_style(&node.status)),
+                Cell::from(if node.enabled { "on" } else { "off" }).style(yes_style(node.enabled)),
+                Cell::from(name),
+                Cell::from(node.peer.clone()).style(muted()),
+            ])
+        })
+        .collect();
+    let widths = [
+        Constraint::Length(9),
+        Constraint::Length(3),
+        Constraint::Min(12),
+        Constraint::Min(12),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(block)
+        .column_spacing(1)
+        .row_highlight_style(highlight_style(focused));
+    let mut state = TableState::default();
+    state.select(Some(app.client_node_sel));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+fn render_client_ports(frame: &mut Frame, area: Rect, app: &App, snapshot: &ClientSnapshot) {
+    let focused = app.client_panel == ClientPanel::Ports;
+    let selected_node = snapshot.nodes.get(app.client_node_sel);
+    let title = selected_node
+        .map(|node| format!(" Port {} ({}) ", node.node_id, node.ports.len()))
+        .unwrap_or_else(|| " Port ".into());
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style(focused))
+        .title(title);
+    let Some(node) = selected_node else {
+        frame.render_widget(
+            Paragraph::new("Pilih node untuk melihat port-nya.")
+                .style(muted())
+                .block(block),
+            area,
+        );
+        return;
+    };
+    if node.ports.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Node ini belum melaporkan port USB.")
+                .style(muted())
+                .block(block),
+            area,
+        );
+        return;
+    }
+    let header = Row::new(vec![
+        "ON", "BUSID", "PRS", "EXP", "VID:PID", "VHCI", "ATTACH", "PRODUCT",
+    ])
+    .style(muted().add_modifier(Modifier::BOLD));
+    let rows: Vec<Row> = node
+        .ports
+        .iter()
+        .map(|port| {
+            let device = port.port.device.as_ref();
+            let (vhci, attach, attach_style) = match &port.attachment {
+                Some(attachment) => (
+                    attachment.vhci_port.to_string(),
+                    attachment.status.clone(),
+                    status_style(&attachment.status),
+                ),
+                None if port.port.in_use => ("-".into(), "busy".into(), status_style("busy")),
+                None => ("-".into(), "-".into(), muted()),
+            };
+            let product = device
+                .and_then(|dev| dev.product.clone())
+                .unwrap_or_else(|| {
+                    if port.port.is_hub {
+                        "(hub)".into()
+                    } else {
+                        "-".into()
+                    }
+                });
+            Row::new(vec![
+                Cell::from(if port.client_enabled { "on" } else { "off" })
+                    .style(yes_style(port.client_enabled)),
+                Cell::from(port.port.busid.clone()).style(if port.port.error.is_some() {
+                    Style::default().fg(Color::Red)
+                } else {
+                    Style::default()
+                }),
+                Cell::from(if port.port.present { "yes" } else { "-" })
+                    .style(yes_style(port.port.present)),
+                Cell::from(if port.port.exported { "yes" } else { "-" })
+                    .style(yes_style(port.port.exported)),
+                Cell::from(
+                    device
+                        .map(|dev| dev.vid_pid.clone())
+                        .unwrap_or_else(|| "-".into()),
+                ),
+                Cell::from(vhci),
+                Cell::from(attach).style(attach_style),
+                Cell::from(product),
+            ])
+        })
+        .collect();
+    let widths = [
+        Constraint::Length(3),
+        Constraint::Length(8),
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(9),
+        Constraint::Length(4),
+        Constraint::Length(8),
+        Constraint::Min(8),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(block)
+        .column_spacing(1)
+        .row_highlight_style(highlight_style(focused));
+    let mut state = TableState::default();
+    state.select(Some(app.client_port_sel));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+fn render_client_detail(frame: &mut Frame, area: Rect, app: &App, snapshot: &ClientSnapshot) {
+    let Some(node) = snapshot.nodes.get(app.client_node_sel) else {
+        return;
+    };
+    let mut spans = vec![Span::styled(
+        format!(" {} ", node.node_id),
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if let Some(port) = node.ports.get(app.client_port_sel) {
+        spans.push(Span::raw(format!(" {}", port.port.busid)));
+        if let Some(device) = &port.port.device {
+            spans.push(Span::raw(format!(
+                " {} {}",
+                device.vid_pid,
+                device.product.as_deref().unwrap_or("")
+            )));
+        }
+        if let Some(attachment) = &port.attachment {
+            let mut text = format!(
+                "  vhci={} status={}",
+                attachment.vhci_port, attachment.status
+            );
+            if !attachment.vid_pid.is_empty() {
+                text.push_str(&format!(" vid_pid={}", attachment.vid_pid));
+            }
+            spans.push(Span::styled(text, status_style(&attachment.status)));
+            if let Some(error) = &attachment.error {
+                spans.push(Span::styled(
+                    format!("  error: {error}"),
+                    Style::default().fg(Color::Red),
+                ));
+            }
+        }
+        if let Some(error) = &port.port.error {
+            spans.push(Span::styled(
+                format!("  error: {error}"),
+                Style::default().fg(Color::Red),
+            ));
+        }
+    } else {
+        spans.push(Span::raw(format!(
+            " {}  peer={}  terakhir={}s",
+            node.name, node.peer, node.last_seen_secs
+        )));
+        if !node.connected {
+            spans.push(Span::styled(" (terputus)", Style::default().fg(Color::Red)));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_unavailable(frame: &mut Frame, area: Rect, role: &str, url: &str, error: Option<&str>) {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("{role} daemon tidak dapat dihubungi"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            url.to_string(),
+            Style::default().fg(Color::Cyan),
+        )),
+    ];
+    if let Some(err) = error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            err.to_string(),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Pastikan daemon berjalan dan URL dashboard benar.",
+        muted(),
+    )));
+    lines.push(Line::from(Span::styled(
+        "Tekan r untuk mencoba lagi.",
+        muted(),
+    )));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red))
+        .title(format!(" {role} "));
+    let paragraph = Paragraph::new(lines)
+        .block(block)
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true });
+    frame.render_widget(paragraph, area);
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
+    let hints = match (app.screen, app.node_panel, app.client_panel) {
+        (Screen::Node, NodePanel::Ports, _) => {
+            "q keluar · ↑↓ pilih · Space on/off · Tab panel · 1/2 layar · r segar · ? bantuan"
+        }
+        (Screen::Node, NodePanel::Clients, _) => {
+            "q keluar · ↑↓ pilih · a tambah · d hapus · Tab panel · 1/2 · r segar · ? bantuan"
+        }
+        (Screen::Client, _, ClientPanel::Nodes) => {
+            "↑↓ pilih · a setujui · x tolak · Spc/e on/off · d detach · Tab panel · ? · q keluar"
+        }
+        (Screen::Client, _, ClientPanel::Ports) => {
+            "↑↓ pilih · Space attach on/off · Tab panel · t auto-approve · ? · q keluar"
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(hints, muted()))),
+        chunks[0],
+    );
+    let message = match app.active_flash() {
+        Some(flash) => {
+            let (marker, style) = if flash.error {
+                ("✗", Style::default().fg(Color::Red))
+            } else {
+                ("✓", Style::default().fg(Color::Green))
+            };
+            Line::from(Span::styled(format!(" {marker} {}", flash.text), style))
+        }
+        None => Line::from(""),
+    };
+    frame.render_widget(Paragraph::new(message), chunks[1]);
+}
+
+fn render_help(frame: &mut Frame, area: Rect) {
+    let width = area.width.saturating_sub(4).clamp(40, 82);
+    let height = area.height.saturating_sub(2).clamp(10, 22);
+    let rect = centered_rect(area, width, height);
+    let lines = vec![
+        Line::from(Span::styled(
+            "Global",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  q / Ctrl-C        keluar"),
+        Line::from("  1 / 2             layar Node / Client"),
+        Line::from("  Tab / Shift-Tab   pindah fokus panel"),
+        Line::from("  ↑↓ / j k          pindah pilihan"),
+        Line::from("  r                 segarkan sekarang"),
+        Line::from("  t                 toggle auto-approve client"),
+        Line::from("  ?                 tutup bantuan"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Layar Node",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  Port: Space/Enter      aktif/nonaktifkan ekspor port"),
+        Line::from("  Client: a              tambah endpoint client"),
+        Line::from("  Client: d / Delete     hapus endpoint terpilih"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Layar Client",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  Node: a / x            setujui / tolak node"),
+        Line::from("  Node: Space / e        aktif/nonaktifkan node"),
+        Line::from("  Node: d                detach semua device node"),
+        Line::from("  Port: Space / Enter    aktif/nonaktifkan auto-attach port"),
+    ];
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Bantuan — tekan tombol apa saja untuk menutup ");
+    let paragraph = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
+    frame.render_widget(paragraph, rect);
+}
+
+fn render_input(frame: &mut Frame, area: Rect, input: &InputState) {
+    let width = area.width.saturating_sub(4).clamp(32, 76);
+    let rect = centered_rect(area, width, 4);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Tambah client endpoint ");
+    let lines = vec![
+        Line::from(Span::styled(input.prompt, muted())),
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(Color::Cyan)),
+            Span::raw(input.value.as_str()),
+            Span::styled("█", Style::default().fg(Color::Cyan)),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web::{self, Request, Response};
+    use std::sync::Mutex;
+
+    #[test]
+    fn parses_url_variants() {
+        let endpoint = HttpEndpoint::parse("127.0.0.1:8080").unwrap();
+        assert_eq!(endpoint.url, "http://127.0.0.1:8080");
+        assert_eq!(endpoint.host, "127.0.0.1");
+        assert_eq!(endpoint.port, 8080);
+        assert_eq!(endpoint.base_path, "");
+
+        let endpoint = HttpEndpoint::parse("http://[::1]:8081/prefix/").unwrap();
+        assert_eq!(endpoint.url, "http://[::1]:8081/prefix");
+        assert_eq!(endpoint.host, "::1");
+        assert_eq!(endpoint.port, 8081);
+        assert_eq!(endpoint.base_path, "/prefix");
+
+        let endpoint = HttpEndpoint::parse("http://example.test").unwrap();
+        assert_eq!(endpoint.port, 80);
+
+        assert!(HttpEndpoint::parse("https://example.test").is_err());
+        assert!(HttpEndpoint::parse("http://[::1").is_err());
+        assert!(HttpEndpoint::parse("http://host:0").is_err());
+    }
+
+    #[test]
+    fn listen_address_becomes_local_url() {
+        assert_eq!(url_from_listen("0.0.0.0:8080"), "http://127.0.0.1:8080");
+        assert_eq!(url_from_listen("[::]:8081"), "http://[::1]:8081");
+        assert_eq!(url_from_listen("127.0.0.1:9000"), "http://127.0.0.1:9000");
+        assert_eq!(url_from_listen("localhost:9000"), "http://localhost:9000");
+    }
+
+    #[test]
+    fn reads_web_listen_from_config_without_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.toml");
+        fs::write(&path, "web_listen = \"0.0.0.0:9123\"\nauth = {}\n").unwrap();
+        assert_eq!(
+            web_url_from_config(&path, "http://fallback").unwrap(),
+            "http://127.0.0.1:9123"
+        );
+        assert_eq!(
+            web_url_from_config(&dir.path().join("missing.toml"), "http://fallback").unwrap(),
+            "http://fallback"
+        );
+    }
+
+    #[test]
+    fn parses_dashboard_state() {
+        let node: NodeSnapshot = serde_json::from_str(
+            r#"{
+                "node": {
+                    "node_id": "rumah",
+                    "name": "Laptop Rumah",
+                    "version": "0.1.0",
+                    "usbip_listen": "10.8.0.1:3240",
+                    "advertise": null
+                },
+                "ports": [{
+                    "busid": "1-2",
+                    "enabled": true,
+                    "present": true,
+                    "exported": true,
+                    "in_use": false,
+                    "is_hub": false,
+                    "device": {
+                        "busid": "1-2",
+                        "vid": 1209,
+                        "pid": 2211,
+                        "vid_pid": "1209:8a33",
+                        "product": "Test Device",
+                        "manufacturer": null,
+                        "serial": null,
+                        "speed": "high",
+                        "busnum": 1,
+                        "devnum": 3,
+                        "interfaces": 1,
+                        "is_hub": false
+                    },
+                    "error": null,
+                    "updated_at": 1
+                }],
+                "clients": [{
+                    "endpoint": "10.8.0.2:3241",
+                    "status": "approved",
+                    "message": null,
+                    "connected": true
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(node.node.node_id, "rumah");
+        assert_eq!(node.ports[0].busid, "1-2");
+        assert_eq!(node.clients[0].status, "approved");
+
+        let client: ClientSnapshot = serde_json::from_str(
+            r#"{
+                "auto_approve": true,
+                "nodes": [{
+                    "node_id": "rumah",
+                    "name": "Laptop Rumah",
+                    "version": "0.1.0",
+                    "peer": "10.8.0.1:54321",
+                    "connected": true,
+                    "status": "approved",
+                    "enabled": true,
+                    "last_seen_secs": 0,
+                    "ports": [{
+                        "busid": "1-2",
+                        "enabled": true,
+                        "present": true,
+                        "exported": true,
+                        "in_use": false,
+                        "is_hub": false,
+                        "device": null,
+                        "error": null,
+                        "updated_at": 1,
+                        "client_enabled": true,
+                        "attachment": {
+                            "vhci_port": 3,
+                            "status": "attached",
+                            "error": null,
+                            "device_key": "1-2:1209:8a33:3:1:high",
+                            "vid_pid": "1209:8a33"
+                        }
+                    }]
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert!(client.auto_approve);
+        assert_eq!(client.nodes[0].ports[0].port.busid, "1-2");
+        assert_eq!(
+            client.nodes[0].ports[0]
+                .attachment
+                .as_ref()
+                .unwrap()
+                .vhci_port,
+            3
+        );
+    }
+
+    #[test]
+    fn http_get_and_post_roundtrip() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let handler = {
+            let seen = Arc::clone(&seen);
+            Arc::new(
+                move |req: &Request| match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", "/api/state") => Response::json(&serde_json::json!({
+                        "node": {
+                            "node_id": "test",
+                            "name": "Test",
+                            "version": "0.1.0",
+                            "usbip_listen": "127.0.0.1:3240",
+                            "advertise": null
+                        },
+                        "ports": [],
+                        "clients": []
+                    })),
+                    ("POST", "/api/ports") => {
+                        let body: serde_json::Value = req.json().unwrap();
+                        seen.lock().unwrap().push(body.to_string());
+                        Response::json(&serde_json::json!({ "ok": true }))
+                    }
+                    _ => Response::error(404, "not found"),
+                },
+            )
+        };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let addr = web::serve("127.0.0.1:0", handler, Arc::clone(&shutdown)).unwrap();
+        let endpoint = HttpEndpoint::parse(&format!("http://{addr}")).unwrap();
+        let snapshot: NodeSnapshot = endpoint.get_json("/api/state").unwrap();
+        assert_eq!(snapshot.node.node_id, "test");
+        endpoint
+            .post_json(
+                "/api/ports",
+                &serde_json::json!({ "busid": "1-2", "enabled": true }),
+            )
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["{\"busid\":\"1-2\",\"enabled\":true}"]
+        );
+        assert!(endpoint
+            .post_json("/api/missing", &serde_json::json!({}))
+            .is_err());
+        shutdown.store(true, Ordering::Relaxed);
+    }
+}

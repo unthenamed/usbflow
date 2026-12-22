@@ -355,7 +355,20 @@ Kedua daemon menjalankan HTTP/1.1 minimal (tanpa framework, tanpa TLS) di `web_l
 
 Default bind `127.0.0.1`. Bila dashboard diekspos ke VPN, lindungi dengan firewall; tidak ada autentikasi HTTP karena kontrol penuh tetap memerlukan akses ke mesin.
 
-### 10.5 Batas dan keamanan
+### 10.5 TUI
+
+`usbflow tui` adalah program terminal (ratatui + crossterm) yang menjadi **client HTTP** dari endpoint dashboard di atas, bukan daemon ketiga. URL default diturunkan dari `web_listen` di `node.toml`/`client.toml` (alamat unspecified `0.0.0.0`/`::` dipetakan ke loopback), dan bisa dioverride dengan `--node-url`/`--client-url` (mis. lewat SSH tunnel).
+
+Desainnya sengaja tidak menyentuh sysfs atau USB/IP langsung:
+
+- Dua thread poller (node dan client) mengambil `GET /api/state` secara periodik; TUI tidak pernah terblokir saat salah satu daemon mati karena request memakai timeout dan hasilnya dikirim lewat channel.
+- Satu action worker mengeksekusi `POST` berurutan dan melaporkan hasilnya ke event loop; setelah aksi berhasil, kedua poller dipaksa segera refresh.
+- Snapshot terakhir dipertahankan saat polling gagal, sehingga tabel tetap terlihat dengan indikator `offline` dan pesan error; bila belum ada snapshot sama sekali, layar menampilkan panel error dan panduan.
+- Semua keputusan tetap dijalankan daemon (pre-arm `match_busid`, sync, attach/detach vhci, approval), jadi TUI tidak menduplikasi state atau aturan keamanan.
+
+Karena memakai API HTTP yang sama, TUI tidak menambah autentikasi baru: jangan ekspos dashboard ke jaringan yang tidak tepercaya.
+
+### 10.6 Batas dan keamanan
 
 - Token yang sama melindungi kontrol dan USB/IP; tetap bukan enkripsi data.
 - Node dan client berjalan sebagai root karena menulis sysfs; dashboard tidak boleh diekspos ke internet.

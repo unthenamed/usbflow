@@ -22,6 +22,7 @@ pub mod server;
 pub mod state;
 pub mod sysfs;
 pub mod system;
+pub mod tui;
 pub mod uevent;
 pub mod vhci;
 pub mod web;
