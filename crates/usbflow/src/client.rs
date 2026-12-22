@@ -206,35 +206,59 @@ pub fn attach(
     sys_root: &Path,
     allow_modprobe: bool,
 ) -> Result<AttachResult> {
+    let imported = prepare_import(endpoint, busid, token, timeout, sys_root, allow_modprobe)?;
+    attach_imported(imported, requested_port, sys_root, allow_modprobe)
+}
+
+/// Check local capacity and run the USB/IP import handshake.
+///
+/// Kept separate from [`attach_imported`] so a daemon can run the slow network
+/// handshake for several ports in parallel and only serialize the fast local
+/// vhci step.
+pub fn prepare_import(
+    endpoint: &Endpoint,
+    busid: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    sys_root: &Path,
+    allow_modprobe: bool,
+) -> Result<ImportedDevice> {
+    // Check local capacity before importing. A successful import marks the
+    // remote device busy in the kernel, so failing afterwards (no vhci port)
+    // would make the next attach hit ST_DEV_BUSY until the server's session
+    // monitor notices the closed socket.
+    let vhci = Vhci::ensure(sys_root, allow_modprobe)?;
+    if !vhci.ports()?.iter().any(|port| port.is_free()) {
+        bail!("no free vhci port for an incoming device");
+    }
+    import(endpoint, busid, token, timeout)
+}
+
+/// Write an imported device into a free vhci port.
+pub fn attach_imported(
+    imported: ImportedDevice,
+    requested_port: Option<u32>,
+    sys_root: &Path,
+    allow_modprobe: bool,
+) -> Result<AttachResult> {
     use std::os::fd::AsRawFd;
 
-    let imported = import(endpoint, busid, token, timeout)?;
     let vhci = Vhci::ensure(sys_root, allow_modprobe)?;
-
     let want_super = matches!(
         imported.device.speed,
         USB_SPEED_SUPER | USB_SPEED_SUPER_PLUS
     );
-    let port = match requested_port {
-        Some(port) => {
-            let found = vhci
-                .ports()?
-                .into_iter()
-                .find(|p| p.port == port)
-                .with_context(|| format!("vhci port {port} does not exist"))?;
-            if !found.is_free() {
-                bail!("vhci port {port} is not free ({})", found.status_name());
-            }
-            if (found.hub == "ss") != want_super {
-                bail!(
-                    "vhci port {port} is on the {} hub, but {} is {}",
-                    found.hub,
-                    imported.device.busid,
-                    imported.device.speed_name()
-                );
-            }
-            found
-        }
+    // Prefer the port this attachment used before so a mode switch keeps the
+    // same local topology. Fall back to any free port when it is gone, on the
+    // wrong speed hub, or already reused by another attachment.
+    let reuse = requested_port.and_then(|port| {
+        vhci.ports()
+            .ok()?
+            .into_iter()
+            .find(|p| p.port == port && p.is_free() && (p.hub == "ss") == want_super)
+    });
+    let port = match reuse {
+        Some(port) => port,
         None => vhci.free_port(imported.device.speed)?.with_context(|| {
             format!(
                 "no free vhci port for {} (detach an existing device first)",

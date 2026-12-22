@@ -126,15 +126,30 @@ pub fn bind(sysfs: &Sysfs, busid: &str, allow_modprobe: bool) -> Result<BindInfo
         let unbind = sysfs.driver_dir(driver).join("unbind");
         system::write_sysfs(&unbind, busid)
             .with_context(|| format!("cannot unbind {busid} from driver {driver}"))?;
-        let ok = wait_until(Duration::from_secs(2), || {
-            sysfs
-                .find(busid)
-                .ok()
-                .flatten()
-                .map(|d| d.driver.is_none())
-                .unwrap_or(false)
-        });
-        if !ok {
+        // Stop waiting immediately if the device was unplugged; otherwise a
+        // vanished device would stall the monitor for the full timeout and
+        // delay claim attempts on other ports.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut released = false;
+        loop {
+            match sysfs.find(busid) {
+                Ok(Some(d)) if d.driver.is_none() => {
+                    released = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {}
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if !released {
+            if sysfs.find(busid).ok().flatten().is_none() {
+                bail!("USB device {busid} disappeared while being claimed");
+            }
             bail!("timed out waiting for {busid} to be released by driver {driver}");
         }
     }
@@ -158,15 +173,32 @@ pub fn bind(sysfs: &Sysfs, busid: &str, allow_modprobe: bool) -> Result<BindInfo
         });
     }
 
-    let ok = wait_until(Duration::from_secs(3), || {
-        sysfs
-            .find(busid)
-            .ok()
-            .flatten()
-            .map(|d| d.is_exported() && d.usbip_status.is_some())
-            .unwrap_or(false)
-    });
-    if !ok {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut exported = false;
+    let mut disappeared = false;
+    loop {
+        match sysfs.find(busid) {
+            Ok(Some(d)) if d.is_exported() && d.usbip_status.is_some() => {
+                exported = true;
+                break;
+            }
+            Ok(None) => {
+                disappeared = true;
+                break;
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !exported {
+        if disappeared {
+            // Keep the pre-armed match entry for the next enumeration of this
+            // port; there is nothing to release right now.
+            bail!("USB device {busid} disappeared before it could be exported");
+        }
         let now = sysfs.find(busid).ok().flatten();
         force_release(sysfs, busid);
         bail!(
@@ -243,13 +275,11 @@ pub fn unbind(
         }
     }
 
-    wait_until(Duration::from_secs(3), || {
-        sysfs
-            .find(busid)
-            .ok()
-            .flatten()
-            .and_then(|d| d.driver)
-            .is_some()
+    wait_until(Duration::from_secs(3), || match sysfs.find(busid) {
+        Ok(Some(d)) => d.driver.is_some(),
+        // The device was unplugged while its driver was being restored.
+        Ok(None) => true,
+        Err(_) => false,
     });
 
     let driver = sysfs.find(busid)?.and_then(|d| d.driver);

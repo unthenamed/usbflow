@@ -22,7 +22,7 @@ use crate::auth::{self, FirstPacket};
 use crate::client;
 use crate::client_config::ClientConfig;
 use crate::control::{self, ClientMsg, JsonStream, NodeMsg, PortState};
-use crate::daemon_state::{load_or_default, save, ClientState};
+use crate::daemon_state::{load_or_default, save, AttachmentRecord, ClientState};
 use crate::system;
 use crate::web::{self, Request, Response};
 
@@ -30,6 +30,18 @@ const ATTACH_TICK: Duration = Duration::from_millis(100);
 /// Keep an emptied port's vhci device briefly; a mode switch can re-use the
 /// same busid within a few hundred milliseconds.
 const ABSENT_GRACE: Duration = Duration::from_millis(300);
+
+/// A port is attachable only after the node has actually bound it to
+/// `usbip-host`. Importing a device that is still owned by a local driver just
+/// burns a retry slot and, on a short-lived bootloader mode, can miss the mode
+/// entirely.
+fn port_ready(port: &PortState, own_attached: bool) -> bool {
+    port.present
+        && !port.is_hub
+        && port.exported
+        && (!port.in_use || own_attached)
+        && port.device.is_some()
+}
 
 struct NodeLink {
     writer: Mutex<TcpStream>,
@@ -72,6 +84,11 @@ struct NodeRecord {
 struct Slot {
     vhci_port: u32,
     busid: String,
+    /// Remote `devid` and kernel socket fd reported by vhci. Together with the
+    /// local busid they identify *this* attachment, so a slot never detaches a
+    /// vhci port that was reused by another node.
+    devid: u32,
+    sockfd: u32,
     device_key: String,
     vid_pid: String,
     status: String,
@@ -122,6 +139,11 @@ pub struct ClientDaemon {
     state: Mutex<ClientState>,
     nodes: Mutex<BTreeMap<String, NodeRecord>>,
     slots: Mutex<BTreeMap<String, Slot>>,
+    attach_inflight: Mutex<BTreeSet<String>>,
+    attach_workers: Mutex<Vec<thread::JoinHandle<()>>>,
+    /// Serializes only the local vhci attach step. The network handshakes run
+    /// in parallel, but two workers must not race for the same free vhci port.
+    attach_lock: Mutex<()>,
     shutdown: Arc<AtomicBool>,
     version: AtomicU64,
     sys_root: PathBuf,
@@ -143,6 +165,9 @@ impl ClientDaemon {
             state: Mutex::new(state),
             nodes: Mutex::new(BTreeMap::new()),
             slots: Mutex::new(BTreeMap::new()),
+            attach_inflight: Mutex::new(BTreeSet::new()),
+            attach_workers: Mutex::new(Vec::new()),
+            attach_lock: Mutex::new(()),
             shutdown: Arc::new(AtomicBool::new(false)),
             version: AtomicU64::new(1),
             sys_root: PathBuf::from("/sys"),
@@ -152,6 +177,11 @@ impl ClientDaemon {
 
     pub fn run(self: Arc<Self>) -> Result<()> {
         self.install_signals()?;
+        // A previous daemon may have left vhci devices attached. They are not
+        // recoverable from userspace state, and they keep the few vhci ports
+        // occupied, so start from a clean controller and let the normal attach
+        // loop recreate only what the nodes currently advertise.
+        self.cleanup_stale_vhci();
 
         let addr: SocketAddr = self.cfg.listen.parse().context("invalid listen address")?;
         let listener = TcpListener::bind(addr)
@@ -186,6 +216,7 @@ impl ClientDaemon {
                         this.reconcile_attachments();
                         thread::sleep(ATTACH_TICK);
                     }
+                    this.join_attach_workers();
                 })?
         };
 
@@ -214,8 +245,10 @@ impl ClientDaemon {
         }
 
         tracing::info!("stopping client; detaching devices");
-        self.detach_all();
+        // Wait for the attach loop to leave any in-progress import before
+        // detaching, otherwise a late attachment can survive shutdown.
         let _ = attach.join();
+        self.detach_all();
         for handle in workers {
             let _ = handle.join();
         }
@@ -228,6 +261,67 @@ impl ClientDaemon {
                 .context("cannot install signal handler")?;
         }
         Ok(())
+    }
+
+    fn cleanup_stale_vhci(&self) {
+        let records: BTreeMap<String, AttachmentRecord> = self.state().attachments.clone();
+        if records.is_empty() {
+            return;
+        }
+        let ports = match crate::vhci::Vhci::ensure(&self.sys_root, self.cfg.modprobe)
+            .and_then(|vhci| vhci.ports())
+        {
+            Ok(ports) => ports,
+            Err(err) => {
+                tracing::warn!(error = %err, "cannot inspect vhci ports at startup");
+                return;
+            }
+        };
+        let mut detached = 0u32;
+        for (key, record) in &records {
+            let Some(port) = ports.iter().find(|port| port.port == record.vhci_port) else {
+                continue;
+            };
+            if port.is_free() {
+                continue;
+            }
+            if port.is_used() {
+                let matches = (record.devid == 0 || port.devid == record.devid)
+                    && (record.sockfd == 0 || port.sockfd == record.sockfd)
+                    && (record.busid.is_empty() || port.busid == record.busid);
+                if !matches {
+                    tracing::warn!(
+                        %key,
+                        port = record.vhci_port,
+                        "recorded vhci port now belongs to another device; leaving it alone"
+                    );
+                    continue;
+                }
+            }
+            match crate::client::detach(port.port, &self.sys_root, self.cfg.modprobe) {
+                Ok(()) => detached += 1,
+                Err(err) => tracing::warn!(
+                    %key,
+                    port = port.port,
+                    status = port.status_name(),
+                    error = %err,
+                    "cannot detach stale vhci port"
+                ),
+            }
+        }
+        {
+            let mut state = self.state();
+            state.attachments.clear();
+        }
+        if let Err(err) = self.save_state() {
+            tracing::warn!(error = %err, "cannot save client state after startup cleanup");
+        }
+        if detached > 0 {
+            tracing::info!(
+                detached,
+                "detached vhci devices left over from a previous run"
+            );
+        }
     }
 
     fn bump(&self) {
@@ -245,6 +339,39 @@ impl ClientDaemon {
     fn save_state(&self) -> Result<()> {
         let snapshot = self.state().clone();
         save(&self.cfg.state_file, &snapshot)
+    }
+
+    fn remember_attachment(&self, key: &str, slot: &Slot) {
+        if slot.vhci_port == 0 {
+            return;
+        }
+        {
+            let mut state = self.state();
+            state.attachments.insert(
+                key.to_string(),
+                AttachmentRecord {
+                    vhci_port: slot.vhci_port,
+                    busid: slot.busid.clone(),
+                    devid: slot.devid,
+                    sockfd: slot.sockfd,
+                },
+            );
+        }
+        if let Err(err) = self.save_state() {
+            tracing::warn!(%key, error = %err, "cannot persist attachment record");
+        }
+    }
+
+    fn forget_attachment(&self, key: &str) {
+        let removed = {
+            let mut state = self.state();
+            state.attachments.remove(key).is_some()
+        };
+        if removed {
+            if let Err(err) = self.save_state() {
+                tracing::warn!(%key, error = %err, "cannot persist attachment removal");
+            }
+        }
     }
 
     fn is_approved(&self, node_id: &str) -> bool {
@@ -298,11 +425,19 @@ impl ClientDaemon {
         node_id: &mut Option<String>,
         generation: &mut u64,
     ) -> Result<()> {
+        // Nodes ping every 2 s. If no message arrives for this long the TCP
+        // connection is half-open and the node should be considered gone.
+        let watchdog = Duration::from_secs(self.cfg.handshake_timeout_secs.max(6));
+        let mut last_rx = Instant::now();
         loop {
             if self.shutdown.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            match reader.recv::<NodeMsg>(Duration::from_millis(500)) {
+            let received = reader.recv::<NodeMsg>(Duration::from_millis(500));
+            if matches!(&received, Ok(Some(_))) {
+                last_rx = Instant::now();
+            }
+            match received {
                 Ok(Some(NodeMsg::Hello {
                     node_id: id,
                     name,
@@ -360,7 +495,11 @@ impl ClientDaemon {
                         self.touch(id, *generation);
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if last_rx.elapsed() >= watchdog {
+                        anyhow::bail!("node control connection timed out");
+                    }
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -453,10 +592,11 @@ impl ClientDaemon {
 
     // -------------------------------------------------------------- attach
 
-    fn reconcile_attachments(&self) {
-        if !self.cfg.auto_attach {
+    fn reconcile_attachments(self: &Arc<Self>) {
+        if !self.cfg.auto_attach || self.shutdown.load(Ordering::Relaxed) {
             return;
         }
+        self.reap_attach_workers();
         let now = Instant::now();
 
         // Snapshot the nodes so the attach work runs without holding locks.
@@ -493,7 +633,12 @@ impl ClientDaemon {
                     continue;
                 }
                 let alive = vhci_ports.iter().any(|port| {
-                    port.port == slot.vhci_port && port.is_used() && port.busid == slot.busid
+                    port.port == slot.vhci_port
+                        && port.is_used()
+                        && port.sockfd != 0
+                        && port.busid == slot.busid
+                        && (slot.devid == 0 || port.devid == slot.devid)
+                        && (slot.sockfd == 0 || port.sockfd == slot.sockfd)
                 });
                 if !alive {
                     tracing::info!(%key, port = slot.vhci_port, "vhci device vanished; reattaching");
@@ -548,8 +693,20 @@ impl ClientDaemon {
                     .unwrap_or(true);
                 if node_usable && node.connected && port_enabled {
                     keep.insert(key.clone());
-                    if port.present && !port.is_hub {
-                        if let Some(device) = &port.device {
+                    if let Some(device) = &port.device {
+                        let existing = self
+                            .slots
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&key)
+                            .cloned();
+                        let own_attached = existing
+                            .as_ref()
+                            .map(|slot| {
+                                slot.status == "attached" && slot.device_key == device.key()
+                            })
+                            .unwrap_or(false);
+                        if port_ready(port, own_attached) {
                             desired.insert(key, (node.node_id.clone(), port.clone(), device.key()));
                         }
                     }
@@ -562,22 +719,29 @@ impl ClientDaemon {
         }
 
         // Drop attachments that are no longer wanted.
-        let stale: Vec<(String, Slot)> = {
-            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<String> = slots
+        let stale: Vec<String> = {
+            let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots
                 .keys()
                 .filter(|key| !keep.contains(*key) && !desired.contains_key(*key))
                 .cloned()
-                .collect();
-            keys.into_iter()
-                .filter_map(|key| slots.remove(&key).map(|slot| (key, slot)))
                 .collect()
         };
-        for (key, slot) in stale {
-            self.detach_slot(&key, &slot);
+        for key in stale {
+            self.detach_key(&key);
         }
 
         let desired_keys: BTreeSet<String> = desired.keys().cloned().collect();
+        {
+            // A port that came back inside the grace window is no longer
+            // absent; clear the timer so a later unplug still gets its grace.
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            for key in &desired_keys {
+                if let Some(slot) = slots.get_mut(key) {
+                    slot.absent_since = None;
+                }
+            }
+        }
         for (key, (node_id, port, _)) in desired {
             let Some(device) = &port.device else { continue };
             let endpoint = match control::data_endpoint(
@@ -608,89 +772,58 @@ impl ClientDaemon {
                     }
                 }
             }
-
-            // Reattach: remove the stale vhci device first so the port can be
-            // reused, keeping the same port number across mode switches.
-            let requested = existing.as_ref().map(|slot| slot.vhci_port);
-            if let Some(slot) = existing {
-                self.detach_slot(&key, &slot);
-            }
-
-            let began = Instant::now();
-            let timeout = Duration::from_secs(self.cfg.handshake_timeout_secs);
-            let mut result = client::attach(
-                &endpoint,
-                &port.busid,
-                Some(&self.token),
-                timeout,
-                requested,
-                &self.sys_root,
-                self.cfg.modprobe,
-            );
-            if result.is_err() && requested.is_some() {
-                // The old port may be on a different speed hub, or already
-                // reused by another attachment.
-                result = client::attach(
-                    &endpoint,
-                    &port.busid,
-                    Some(&self.token),
-                    timeout,
-                    None,
-                    &self.sys_root,
-                    self.cfg.modprobe,
-                );
-            }
-
-            match result {
-                Ok(attached) => {
-                    let slot = Slot {
-                        vhci_port: attached.port.port,
-                        busid: attached.port.busid.clone(),
-                        device_key: device.key(),
-                        vid_pid: device.vid_pid.clone(),
-                        status: "attached".into(),
-                        error: None,
-                        next_attempt: None,
-                        absent_since: None,
-                    };
-                    tracing::info!(
-                        %key,
-                        vhci_port = slot.vhci_port,
-                        busid = %port.busid,
-                        vid_pid = %slot.vid_pid,
-                        elapsed_ms = began.elapsed().as_millis() as u64,
-                        "attached node port"
-                    );
-                    self.slots
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(key, slot);
-                    self.bump();
+            {
+                let mut inflight = self
+                    .attach_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if inflight.contains(&key) {
+                    continue;
                 }
+                inflight.insert(key.clone());
+            }
+
+            // Run one attach per port. A slow or unreachable node must not
+            // delay a device that just appeared on a different node.
+            let requested = existing
+                .as_ref()
+                .map(|slot| slot.vhci_port)
+                .filter(|port| *port != 0);
+            let this = Arc::clone(self);
+            let worker_key = key.clone();
+            let worker_port = port.clone();
+            let worker_device_key = device.key();
+            let spawned = thread::Builder::new()
+                .name(format!("usbflow-attach-{key}"))
+                .spawn(move || {
+                    this.attach_worker(
+                        worker_key,
+                        worker_port,
+                        worker_device_key,
+                        endpoint,
+                        existing,
+                        requested,
+                    );
+                });
+            match spawned {
+                Ok(handle) => self
+                    .attach_workers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(handle),
                 Err(err) => {
-                    tracing::warn!(%key, busid = %port.busid, error = %err, "attach failed");
-                    let slot = Slot {
-                        vhci_port: requested.unwrap_or(0),
-                        busid: String::new(),
-                        device_key: device.key(),
-                        vid_pid: device.vid_pid.clone(),
-                        status: "error".into(),
-                        error: Some(format!("{err:#}")),
-                        next_attempt: Some(now + self.cfg.retry()),
-                        absent_since: None,
-                    };
-                    self.slots
+                    self.attach_inflight
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(key, slot);
-                    self.bump();
+                        .remove(&key);
+                    tracing::warn!(%key, error = %err, "cannot spawn attach worker");
                 }
             }
         }
 
         // Track ports that briefly disappear so their attachment survives a
         // fast re-enumeration, and detach once the gap is real.
-        let vanished: Vec<(String, Slot)> = {
+        let vanished: Vec<String> = {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::new();
             let keys: Vec<String> = slots.keys().cloned().collect();
@@ -706,43 +839,310 @@ impl ClientDaemon {
                 };
                 match slot.absent_since {
                     None => slot.absent_since = Some(now),
-                    Some(at) if now.duration_since(at) >= ABSENT_GRACE => {
-                        if let Some(slot) = slots.remove(&key) {
-                            out.push((key, slot));
-                        }
-                    }
+                    Some(at) if now.duration_since(at) >= ABSENT_GRACE => out.push(key),
                     Some(_) => {}
                 }
             }
             out
         };
-        for (key, slot) in vanished {
-            self.detach_slot(&key, &slot);
+        for key in vanished {
+            self.detach_key(&key);
         }
     }
 
-    fn detach_slot(&self, key: &str, slot: &Slot) {
-        if slot.vhci_port == 0 {
+    #[allow(clippy::too_many_arguments)]
+    fn attach_worker(
+        self: Arc<Self>,
+        key: String,
+        port: PortState,
+        device_key: String,
+        endpoint: client::Endpoint,
+        existing: Option<Slot>,
+        requested: Option<u32>,
+    ) {
+        if self.shutdown.load(Ordering::Relaxed) {
+            self.finish_attach(&key);
             return;
         }
+        if let Some(slot) = &existing {
+            if !self.detach_slot(&key, slot) {
+                self.mark_slot_error(&key, "cannot detach old vhci port".into());
+                self.finish_attach(&key);
+                return;
+            }
+            self.forget_attachment(&key);
+        }
+
+        let began = Instant::now();
+        let timeout = Duration::from_secs(self.cfg.handshake_timeout_secs);
+        // The slow network handshake runs without the vhci lock so one
+        // unreachable node cannot block another port's attach.
+        let imported = match client::prepare_import(
+            &endpoint,
+            &port.busid,
+            Some(&self.token),
+            timeout,
+            &self.sys_root,
+            self.cfg.modprobe,
+        ) {
+            Ok(imported) => imported,
+            Err(err) => {
+                self.store_attach_error(&key, &port, device_key, err);
+                self.finish_attach(&key);
+                self.bump();
+                return;
+            }
+        };
+        if self.shutdown.load(Ordering::Relaxed) {
+            // Dropping the imported stream closes the USB/IP session.
+            drop(imported);
+            self.finish_attach(&key);
+            return;
+        }
+        let result = {
+            let _guard = self.attach_lock.lock().unwrap_or_else(|e| e.into_inner());
+            client::attach_imported(imported, requested, &self.sys_root, self.cfg.modprobe)
+        };
+
+        if self.shutdown.load(Ordering::Relaxed) {
+            if let Ok(attached) = result {
+                let _ = client::detach(attached.port.port, &self.sys_root, self.cfg.modprobe);
+            }
+            self.finish_attach(&key);
+            return;
+        }
+
+        let vid_pid = port
+            .device
+            .as_ref()
+            .map(|device| device.vid_pid.clone())
+            .unwrap_or_default();
+        match result {
+            Ok(attached) => {
+                let slot = Slot {
+                    vhci_port: attached.port.port,
+                    busid: attached.port.busid.clone(),
+                    devid: attached.port.devid,
+                    sockfd: attached.port.sockfd,
+                    device_key,
+                    vid_pid: vid_pid.clone(),
+                    status: "attached".into(),
+                    error: None,
+                    next_attempt: None,
+                    absent_since: None,
+                };
+                tracing::info!(
+                    %key,
+                    vhci_port = slot.vhci_port,
+                    busid = %port.busid,
+                    vid_pid = %vid_pid,
+                    elapsed_ms = began.elapsed().as_millis() as u64,
+                    "attached node port"
+                );
+                self.slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.clone(), slot.clone());
+                self.remember_attachment(&key, &slot);
+            }
+            Err(err) => {
+                self.store_attach_error(&key, &port, device_key, err);
+            }
+        }
+        self.finish_attach(&key);
+        self.bump();
+    }
+
+    fn store_attach_error(
+        &self,
+        key: &str,
+        port: &PortState,
+        device_key: String,
+        err: anyhow::Error,
+    ) {
+        tracing::warn!(%key, busid = %port.busid, error = %err, "attach failed");
+        let vid_pid = port
+            .device
+            .as_ref()
+            .map(|device| device.vid_pid.clone())
+            .unwrap_or_default();
+        let slot = Slot {
+            // A failed attach has no owned vhci port. Keeping the old number
+            // here could make a later cleanup detach a port that another
+            // attachment has since reused.
+            vhci_port: 0,
+            busid: String::new(),
+            devid: 0,
+            sockfd: 0,
+            device_key,
+            vid_pid,
+            status: "error".into(),
+            error: Some(format!("{err:#}")),
+            next_attempt: Some(Instant::now() + self.cfg.retry()),
+            absent_since: None,
+        };
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), slot);
+    }
+
+    fn finish_attach(&self, key: &str) {
+        self.attach_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+
+    fn mark_slot_error(&self, key: &str, error: String) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = slots.get_mut(key) {
+            slot.status = "error".into();
+            slot.error = Some(error);
+            slot.next_attempt = Some(Instant::now() + self.cfg.retry());
+            slot.absent_since = None;
+        } else {
+            drop(slots);
+            self.set_error(key, error);
+            return;
+        }
+        drop(slots);
+        self.bump();
+    }
+
+    fn reap_attach_workers(&self) {
+        let mut workers = self
+            .attach_workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        workers.retain(|handle| !handle.is_finished());
+    }
+
+    fn join_attach_workers(&self) {
+        loop {
+            let handle = self
+                .attach_workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
+            match handle {
+                Some(handle) => {
+                    let _ = handle.join();
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn detach_key(&self, key: &str) -> bool {
+        if self
+            .attach_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+        {
+            // The attach worker owns this key right now. Let it finish first;
+            // the next reconcile pass will detach the result if it is stale.
+            return false;
+        }
+        let slot = self
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned();
+        let Some(slot) = slot else {
+            self.forget_attachment(key);
+            return true;
+        };
+        if !self.detach_slot(key, &slot) {
+            return false;
+        }
+        let removed = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let same = slots
+                .get(key)
+                .map(|current| {
+                    current.vhci_port == slot.vhci_port && current.device_key == slot.device_key
+                })
+                .unwrap_or(false);
+            if same {
+                slots.remove(key);
+            }
+            same
+        };
+        if removed {
+            self.forget_attachment(key);
+        }
+        true
+    }
+
+    fn detach_slot(&self, key: &str, slot: &Slot) -> bool {
+        if slot.vhci_port == 0 {
+            return true;
+        }
+        // The vhci port number can be reused by another node attachment. Only
+        // detach it when it is still the device this slot owns. A port in
+        // ERROR/NOTASSIGNED state has no active device and is safe to clear.
+        let current = match crate::vhci::Vhci::ensure(&self.sys_root, self.cfg.modprobe)
+            .and_then(|vhci| vhci.ports())
+        {
+            Ok(ports) => ports.into_iter().find(|port| port.port == slot.vhci_port),
+            Err(err) => {
+                tracing::warn!(
+                    %key,
+                    port = slot.vhci_port,
+                    error = %err,
+                    "cannot inspect vhci port before detach"
+                );
+                return false;
+            }
+        };
+        match current {
+            None => return true,
+            Some(port) if port.is_free() => return true,
+            Some(port) if port.is_used() => {
+                let unknown = slot.devid == 0 && slot.sockfd == 0;
+                let reused = port.busid != slot.busid
+                    || (slot.devid != 0 && port.devid != slot.devid)
+                    || (slot.sockfd != 0 && port.sockfd != slot.sockfd);
+                if unknown || reused {
+                    tracing::warn!(
+                        %key,
+                        port = slot.vhci_port,
+                        expected_devid = slot.devid,
+                        actual_devid = port.devid,
+                        "vhci port was reused by another attachment; not detaching"
+                    );
+                    return true;
+                }
+            }
+            Some(_) => {}
+        }
         match client::detach(slot.vhci_port, &self.sys_root, self.cfg.modprobe) {
-            Ok(()) => tracing::info!(%key, port = slot.vhci_port, "detached node port"),
-            Err(err) => tracing::debug!(
-                %key,
-                port = slot.vhci_port,
-                error = %err,
-                "detach skipped"
-            ),
+            Ok(()) => {
+                tracing::info!(%key, port = slot.vhci_port, "detached node port");
+                true
+            }
+            Err(err) => {
+                tracing::debug!(
+                    %key,
+                    port = slot.vhci_port,
+                    error = %err,
+                    "detach skipped"
+                );
+                false
+            }
         }
     }
 
     fn detach_all(&self) {
-        let slots: Vec<(String, Slot)> = {
-            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *slots).into_iter().collect()
+        let keys: Vec<String> = {
+            let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.keys().cloned().collect()
         };
-        for (key, slot) in slots {
-            self.detach_slot(&key, &slot);
+        for key in keys {
+            let _ = self.detach_key(&key);
         }
     }
 
@@ -751,6 +1151,8 @@ impl ClientDaemon {
         let slot = slots.entry(key.to_string()).or_insert_with(|| Slot {
             vhci_port: 0,
             busid: String::new(),
+            devid: 0,
+            sockfd: 0,
             device_key: String::new(),
             vid_pid: String::new(),
             status: "error".into(),
@@ -854,14 +1256,7 @@ impl ClientDaemon {
                 }
                 if !body.enabled {
                     let key = ClientState::attachment_key(&body.node_id, &body.busid);
-                    let slot = self
-                        .slots
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&key);
-                    if let Some(slot) = slot {
-                        self.detach_slot(&key, &slot);
-                    }
+                    self.detach_key(&key);
                 }
                 if let Err(err) = self.save_state() {
                     return Response::error(500, format!("{err:#}"));
@@ -941,19 +1336,16 @@ impl ClientDaemon {
 
     fn detach_node(&self, node_id: &str) {
         let prefix = format!("{node_id}/");
-        let slots: Vec<(String, Slot)> = {
-            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<String> = slots
+        let keys: Vec<String> = {
+            let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots
                 .keys()
                 .filter(|key| key.starts_with(&prefix))
                 .cloned()
-                .collect();
-            keys.into_iter()
-                .filter_map(|key| slots.remove(&key).map(|slot| (key, slot)))
                 .collect()
         };
-        for (key, slot) in slots {
-            self.detach_slot(&key, &slot);
+        for key in keys {
+            let _ = self.detach_key(&key);
         }
     }
 }
@@ -979,4 +1371,54 @@ fn node_usbip_port(nodes: &[NodeRecord], node_id: &str) -> u16 {
         .find(|node| node.node_id == node_id)
         .map(|node| node.usbip_port)
         .unwrap_or(3240)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::DeviceSnapshot;
+
+    fn device() -> DeviceSnapshot {
+        DeviceSnapshot {
+            busid: "1-2".into(),
+            vid: 0x046d,
+            pid: 0xc077,
+            vid_pid: "046d:c077".into(),
+            product: None,
+            manufacturer: None,
+            serial: None,
+            speed: "high-speed".into(),
+            busnum: 1,
+            devnum: 7,
+            interfaces: 1,
+            is_hub: false,
+        }
+    }
+
+    fn port(exported: bool, in_use: bool, is_hub: bool) -> PortState {
+        PortState {
+            busid: "1-2".into(),
+            enabled: true,
+            present: true,
+            exported,
+            in_use,
+            is_hub,
+            device: Some(device()),
+            error: None,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn only_exported_ports_are_attachable() {
+        assert!(!port_ready(&port(false, false, false), false));
+        assert!(port_ready(&port(true, false, false), false));
+        assert!(!port_ready(&port(true, false, true), false));
+    }
+
+    #[test]
+    fn a_busy_port_is_only_attachable_when_we_own_it() {
+        assert!(!port_ready(&port(true, true, false), false));
+        assert!(port_ready(&port(true, true, false), true));
+    }
 }

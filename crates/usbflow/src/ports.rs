@@ -27,10 +27,25 @@ use crate::system;
 
 const BIND_RETRY: Duration = Duration::from_millis(500);
 
+/// Fast retry window for a freshly appeared device. A device that changes mode
+/// can live for only a few hundred milliseconds; one transient bind failure
+/// must not make us wait a full half second before trying again.
+fn claim_retry_delay(failures: u32) -> Duration {
+    match failures {
+        0 => Duration::ZERO,
+        1..=2 => Duration::from_millis(100),
+        3..=5 => Duration::from_millis(250),
+        _ => BIND_RETRY,
+    }
+}
+
 struct Inner {
     state: NodeState,
     errors: BTreeMap<String, String>,
     last_bind: BTreeMap<String, Instant>,
+    /// Consecutive claim failures per busid, reset as soon as the port is
+    /// empty or the device is owned by usbip-host.
+    claim_failures: BTreeMap<String, u32>,
 }
 
 pub struct PortManager {
@@ -55,6 +70,7 @@ impl PortManager {
                 state,
                 errors: BTreeMap::new(),
                 last_bind: BTreeMap::new(),
+                claim_failures: BTreeMap::new(),
             }),
             version: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
@@ -208,14 +224,20 @@ impl PortManager {
             bail!("invalid busid {busid:?}");
         }
         self.ensure_host()?;
-        export::arm(&self.sysfs, busid)?;
-        if let Some(dev) = self.sysfs.find(busid)? {
+        // Check the device before touching match_busid. Arming a hub or a
+        // virtual vhci device would leave a permanent entry that can never be
+        // safely removed while the port is empty.
+        let dev = self.sysfs.find(busid)?;
+        if let Some(dev) = &dev {
             if dev.is_virtual() {
                 bail!("refusing to export a device on the virtual vhci controller");
             }
             if dev.device.b_device_class == 0x09 {
                 bail!("hubs are not exported; select a downstream port instead");
             }
+        }
+        export::arm(&self.sysfs, busid)?;
+        if let Some(dev) = dev {
             if dev.driver.as_deref() != Some(USBIP_HOST_DRIVER) {
                 export::bind(&self.sysfs, busid, self.modprobe)
                     .with_context(|| format!("cannot claim {busid} for usbip-host"))?;
@@ -268,15 +290,13 @@ impl PortManager {
         }
         // The selection may have changed while we waited for the lock.
         let enabled: BTreeSet<String> = self.enabled_ports().into_iter().collect();
-
-        // A port that was disabled while empty stays in the kernel match table
-        // (the kernel only clears `ADDED` entries via `rebind`). Release any
-        // device that appears on such a port before it is hijacked for long.
-        for busid in export::armed_busids(&self.sysfs) {
-            if !enabled.contains(&busid) {
-                self.release_stale(&busid);
-            }
-        }
+        // Capture stale entries now, but release them only after the enabled
+        // ports are reconciled. A slow unbind on a disabled port must not delay
+        // a device that just appeared on an active port.
+        let stale: Vec<String> = export::armed_busids(&self.sysfs)
+            .into_iter()
+            .filter(|busid| !enabled.contains(busid))
+            .collect();
 
         for busid in enabled {
             if !export::is_armed(&self.sysfs, &busid) {
@@ -297,6 +317,7 @@ impl PortManager {
             };
             let Some(dev) = dev else {
                 self.clear_error(&busid);
+                self.reset_claim_failures(&busid);
                 continue;
             };
             if dev.is_virtual() {
@@ -309,18 +330,24 @@ impl PortManager {
             }
             if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
                 self.clear_error(&busid);
+                self.reset_claim_failures(&busid);
                 continue;
             }
             if dev.is_in_use() {
                 continue;
             }
 
-            let should_try = self
-                .lock()
-                .last_bind
-                .get(&busid)
-                .map(|at| at.elapsed() >= BIND_RETRY)
-                .unwrap_or(true);
+            let (should_try, failures) = {
+                let inner = self.lock();
+                let failures = inner.claim_failures.get(&busid).copied().unwrap_or(0);
+                let delay = claim_retry_delay(failures);
+                let due = inner
+                    .last_bind
+                    .get(&busid)
+                    .map(|at| at.elapsed() >= delay)
+                    .unwrap_or(true);
+                (due, failures)
+            };
             if !should_try {
                 continue;
             }
@@ -333,14 +360,27 @@ impl PortManager {
                         previous_driver = ?info.original_driver,
                         "claimed newly appeared USB device"
                     );
+                    self.reset_claim_failures(&busid);
                     self.clear_error(&busid);
                     self.bump();
                 }
                 Err(err) => {
-                    tracing::debug!(%busid, error = %err, "claim attempt failed");
+                    tracing::debug!(
+                        %busid,
+                        attempt = failures + 1,
+                        error = %err,
+                        "claim attempt failed"
+                    );
+                    self.lock()
+                        .claim_failures
+                        .insert(busid.clone(), failures.saturating_add(1));
                     self.set_error(&busid, format!("{err:#}"));
                 }
             }
+        }
+
+        for busid in stale {
+            self.release_stale(&busid);
         }
     }
 
@@ -382,6 +422,12 @@ impl PortManager {
         }
     }
 
+    fn reset_claim_failures(&self, busid: &str) {
+        let mut inner = self.lock();
+        inner.claim_failures.remove(busid);
+        inner.last_bind.remove(busid);
+    }
+
     fn set_error(&self, busid: &str, error: String) {
         let mut inner = self.lock();
         if inner.errors.get(busid) != Some(&error) {
@@ -407,6 +453,12 @@ impl PortManager {
         for busid in &enabled {
             let dev = self.sysfs.find(busid).ok().flatten();
             out.push(port_state(busid, true, dev.as_ref(), errors.get(busid)));
+        }
+        // `updated_at` is a UI timestamp, not part of the control state. Keep
+        // it stable here so the node only publishes a new version when the
+        // device really changes, not on every 200 ms monitor tick.
+        for port in &mut out {
+            port.updated_at = 0;
         }
         sort_ports(&mut out);
         out
@@ -547,6 +599,14 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn claim_retry_starts_fast_then_backs_off() {
+        assert!(claim_retry_delay(0).is_zero());
+        assert!(claim_retry_delay(1) < BIND_RETRY);
+        assert!(claim_retry_delay(3) < BIND_RETRY);
+        assert_eq!(claim_retry_delay(6), BIND_RETRY);
+    }
+
+    #[test]
     fn empty_port_can_be_armed_and_disarmed() {
         let root = tempfile::tempdir().unwrap();
         let host = root.path().join("bus/usb/drivers/usbip-host");
@@ -560,6 +620,7 @@ mod tests {
         assert!(export::is_armed(&manager.sysfs, "1-4"));
         assert_eq!(manager.client_snapshot()[0].busid, "1-4");
         assert!(!manager.client_snapshot()[0].present);
+        assert_eq!(manager.client_snapshot()[0].updated_at, 0);
 
         manager.set_enabled("1-4", false).unwrap();
         assert!(!manager.is_enabled("1-4"));

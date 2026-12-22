@@ -298,7 +298,11 @@ Entri `match_busid` dipertahankan selama port aktif. `stub_probe()` di kernel ak
 
 Menonaktifkan port menghapusnya dari set aktif **sebelum** memanggil `unbind`, lalu `export::unbind()` melepas sesi (`usbip_sockfd = -1`), unbind `usbip-host`, `del match_busid`, dan `rebind` agar driver normal (`usb`, `usbhid`, ...) kembali. Urutan state-dulu ini penting: monitor thread tidak boleh meng-arm ulang port di antara restore dan update state. `export::unbind()` juga menolak menghapus entri `match_busid` bila device masih terikat: `del` pada entri yang terikat membuat status kernel `REMOV` dan `stub_disconnect()` berikutnya menabrak `BUG()`.
 
-Satu batasan kernel: `del` hanya benar-benar menghapus entri berstatus `OTHER` (yang diset oleh atribut `rebind`). Port kosong yang di-disarm tetap tercantum di `match_busid` dengan status `ADDED`. Node menanganinya lewat `sync()`: setiap busid yang ter-arm tetapi tidak ada di selection dilepas segera setelah device muncul (`release_stale()`), sehingga driver lokal kembali dan client tidak pernah melihat port itu. `rebind` tidak pernah dipanggil saat device tidak ada karena kernel menyimpan pointer `udev` yang bisa sudah tidak valid.
+Satu batasan kernel: `del` hanya benar-benar menghapus entri berstatus `OTHER` (yang diset oleh atribut `rebind`), dan `rebind` langsung men-dereference `busid_priv->udev` sehingga tidak aman dipanggil saat port kosong. Port kosong yang di-disarm tetap tercantum di `match_busid` dengan status `ADDED`. Node menanganinya lewat `sync()`: setiap busid yang ter-arm tetapi tidak ada di selection dilepas segera setelah device muncul (`release_stale()`), sehingga driver lokal kembali dan client tidak pernah melihat port itu. Konsekuensinya, bila node sedang **mati**, device yang muncul di port kosong yang masih ter-arm bisa sempat diklaim `usbip-host`; saat node hidup lagi `sync()` melepasnya (bila port tidak diaktifkan). `sync()` memproses port aktif lebih dulu, baru melepas entri stale, agar `unbind()` yang lambat pada port nonaktif tidak menunda device baru di port aktif.
+
+Tabel `match_busid` kernel dibatasi `MAX_BUSID = 16` entri. Setiap busid yang pernah di-arm dan belum pernah di-rebind memakai satu slot, termasuk port kosong yang sudah dinonaktifkan. Jangan mengaktifkan lebih dari 16 busid berbeda dalam masa hidup modul `usbip-host` yang sama.
+
+Klaim device memakai retry adaptif: percobaan pertama langsung, lalu 100 ms / 250 ms / 500 ms. Ini menangkap mode yang hanya hidup singkat tanpa membanjiri log bila `bind()` gagal permanen.
 
 Node sengaja **tidak** meng-unbind saat client putus (`auto_unbind = false`). Port tetap siap untuk device/mode berikutnya.
 
@@ -317,7 +321,7 @@ node                                          client
   │ ◄──────────────────────────── {"type":"pong"}│
 ```
 
-Pesan adalah satu baris JSON (`serde` tagged enum). Batas satu baris 256 KiB. `state` dikirim hanya ketika snapshot port berubah, sehingga client tidak perlu polling untuk melihat device baru.
+Pesan adalah satu baris JSON (`serde` tagged enum). Batas satu baris 256 KiB. `state` dikirim hanya ketika snapshot port berubah (snapshot kontrol tidak menyertakan `updated_at`, jadi tidak ada version churn tiap tick), sehingga client tidak perlu polling untuk melihat device baru. Node mengirim `ping` tiap 2 detik dan client menjawab `pong`; kedua sisi memutus koneksi yang tidak menerima pesan selama 6–10 detik supaya TCP half-open tidak membuat node tampak online selamanya.
 
 `welcome.approved = false` berarti node terdaftar tetapi port belum boleh dipakai. Client dapat menyetujui/menolak kapan saja; keputusan disimpan di `client.json` dan dikirim ulang lewat `welcome`.
 
@@ -325,8 +329,8 @@ Pesan adalah satu baris JSON (`serde` tagged enum). Batas satu baris 256 KiB. `s
 
 Setiap 100 ms client membandingkan keinginan dengan kenyataan:
 
-1. **Keinginan**: node `approved && enabled && connected`, port `client_enabled && present && !hub`, dan device punya identitas.
-2. **Kenyataan**: entri `Slot` di memori berisi vhci port, `device_key`, status, dan waktu retry.
+1. **Keinginan**: node `approved && enabled && connected`, port `client_enabled && present && exported && !hub && (!in_use || sudah kita attach)`, dan device punya identitas. Gate `exported` mencegah import sebelum node selesai mem-bind device ke `usbip-host`.
+2. **Kenyataan**: entri `Slot` di memori berisi vhci port, `busid`, `devid`, `sockfd`, `device_key`, status, dan waktu retry. `devid` + `sockfd` diverifikasi terhadap `vhci/status` sebelum detach agar nomor vhci yang dipakai ulang attachment lain tidak salah dilepas.
 3. Bila `device_key` berubah (devnum, busid, speed, atau vid:pid berubah), vhci lama di-detach lalu device baru di-import dan di-attach ke port yang sama bila memungkinkan.
 4. Bila vhci port hilang dari `status` (node restart, sesi USB/IP putus), slot ditandai error dan di-attach ulang pada tick berikutnya.
 5. Bila port hilang sebentar (mode switch), vhci dibiarkan sampai `ABSENT_GRACE = 300 ms`; setelah itu di-detach.
@@ -334,7 +338,7 @@ Setiap 100 ms client membandingkan keinginan dengan kenyataan:
 
 `device_key` dibentuk dari `busid:vid:pid:devnum:busnum:speed`. `devnum` berubah setiap re-enumerasi, jadi mode switch selalu terdeteksi walaupun busid tetap.
 
-Attach memakai `client::attach()` yang sama dengan CLI: handshake USB/IP di userspace, lalu fd ditulis ke `vhci_hcd.0/attach`. Setelah itu kernel memiliki socket; client hanya memantau status.
+Setiap attach berjalan di worker thread sendiri: handshake jaringan (`client::prepare_import`) paralel tanpa lock, sedangkan langkah lokal `client::attach_imported` (pilih vhci port + tulis `attach`) diserialkan dengan satu mutex. Jadi node yang lambat/tidak terjangkau tidak menunda attach port lain. Attachment yang berhasil dicatat di `client.json`; saat daemon start, hanya attachment yang tercatat dan cocok identitasnya (`devid`/`sockfd`/`busid`) yang di-detach, sehingga sisa run sebelumnya dibersihkan tanpa mengganggu port vhci milik proses lain.
 
 ### 10.4 Dashboard
 

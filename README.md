@@ -94,11 +94,12 @@ sudo usbflow-client status --json
 ### Perilaku yang perlu diketahui
 
 - Node **tidak** melepas device saat client putus. Port tetap diekspor agar mode berikutnya bisa langsung diambil. Ini disengaja.
-- Menonaktifkan port di dashboard node adalah satu-satunya jalur yang melepas `usbip-host` dan mengembalikan driver asli.
-- Port kosong yang dinonaktifkan masih tercatat di `match_busid` (batasan kernel). Begitu device muncul di port itu, node langsung melepasnya dan mengembalikan driver lokal; client tidak pernah melihatnya.
+- Menonaktifkan port di dashboard node adalah jalur normal yang melepas `usbip-host` dan mengembalikan driver asli. Saat node dimatikan, port yang sedang berisi device juga di-restore.
+- Port kosong yang dinonaktifkan masih tercatat di `match_busid` (batasan kernel: `del` tidak menghapus entri `ADDED`, dan `rebind` tidak aman tanpa device). Begitu device muncul di port itu, node langsung melepasnya dan mengembalikan driver lokal; client tidak pernah melihatnya. Selama node **mati**, device yang muncul di port kosong yang masih ter-arm bisa tertahan di `usbip-host` sampai node dijalankan lagi (lalu langsung dilepas bila port tidak aktif). Karena itu, nonaktifkan port atau pastikan node hidup saat mencolok device baru.
+- Tabel `match_busid` kernel hanya punya **16 slot** (`MAX_BUSID`). Jangan memilih lebih dari 16 busid berbeda; port nonaktif yang kosong tetap memakai slot sampai device pernah dilepas lewat `rebind`.
 - Node menganggap dirinya pemilik `usbip-host` di mesin itu; jangan jalankan `usbip bind` manual untuk port yang sama saat node aktif.
 - Satu port fisik = satu client pada satu waktu (batasan USB).
-- Client boleh memakai banyak node sekaligus; setiap port mendapat vhci port sendiri.
+- Client boleh memakai banyak node sekaligus; setiap port mendapat vhci port sendiri. Attach berjalan paralel per port, jadi satu node yang lambat tidak menunda port lain. Client juga mencatat attachment vhci di `client.json` dan membersihkan sisa attachment miliknya saat start ulang.
 - Kontrol dan USB/IP memakai token yang sama; tetap jalankan di WireGuard/Tailscale karena data USB tidak dienkripsi userspace.
 
 ---
@@ -144,12 +145,12 @@ Rust menangani semuanya yang bisa dan layak ditangani di userspace: protokol USB
 - **JSON output** untuk `list`, `local`, `status`.
 - **`doctor` / `check`** dengan hint actionable (modul, root, token permission, port).
 - **systemd unit** dan contoh konfigurasi.
-- **40 test** (unit + integrasi TCP) — protokol, ACL, auth, parsing sysfs/vhci, kontrol node/client, client/server handshake.
+- **44 test** (unit + integrasi TCP) — protokol, ACL, auth, parsing sysfs/vhci, kontrol node/client, client/server handshake.
 
 ### Roadmap (belum ada)
 
 - Metrik Prometheus dan grafik bandwidth/latency per port.
-- Adopsi sesi kernel lama setelah daemon crash (saat ini restart akan meminta client attach ulang).
+- Adopsi sesi kernel lama setelah daemon crash (saat ini sisa attachment dibersihkan lalu di-attach ulang otomatis).
 - Kontrol daya port (power cycle) dari dashboard.
 - Lease/mutex antar-client yang lebih eksplisit untuk satu port.
 - Data plane userspace (usbfs) untuk sistem tanpa modul USB/IP.

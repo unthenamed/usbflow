@@ -27,6 +27,21 @@ pub struct NodeState {
     pub clients: Vec<String>,
 }
 
+/// Identity of a vhci attachment owned by the daemon. Persisted so a restart
+/// can detach devices left behind by a previous run without touching vhci
+/// ports that belong to someone else.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentRecord {
+    pub vhci_port: u32,
+    #[serde(default)]
+    pub busid: String,
+    #[serde(default)]
+    pub devid: u32,
+    #[serde(default)]
+    pub sockfd: u32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientState {
@@ -42,6 +57,9 @@ pub struct ClientState {
     /// node_id -> busid -> enabled
     #[serde(default)]
     pub enabled_ports: BTreeMap<String, BTreeMap<String, bool>>,
+    /// attachment key (`node_id/busid`) -> vhci attachment owned by us
+    #[serde(default)]
+    pub attachments: BTreeMap<String, AttachmentRecord>,
 }
 
 impl ClientState {
@@ -120,6 +138,27 @@ mod tests {
         state.set_port_enabled("rumah", "1-2", false);
         assert!(!state.port_enabled("rumah", "1-2"));
         assert!(state.port_enabled("rumah", "1-3"));
+    }
+
+    #[test]
+    fn attachment_records_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let mut state = ClientState::default();
+        state.attachments.insert(
+            "rumah/1-2".into(),
+            AttachmentRecord {
+                vhci_port: 3,
+                busid: "1-2".into(),
+                devid: 0x0001_0007,
+                sockfd: 12,
+            },
+        );
+        save(&path, &state).unwrap();
+        let loaded: ClientState = load_or_default(&path).unwrap();
+        let record = &loaded.attachments["rumah/1-2"];
+        assert_eq!(record.vhci_port, 3);
+        assert_eq!(record.devid, 0x0001_0007);
     }
 
     #[test]

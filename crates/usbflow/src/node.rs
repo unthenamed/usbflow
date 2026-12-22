@@ -370,6 +370,7 @@ impl NodeDaemon {
 
         let mut last_version = 0u64;
         let mut last_ping = Instant::now();
+        let mut last_rx = Instant::now();
         loop {
             if self.shutdown.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
                 return Ok(());
@@ -387,7 +388,11 @@ impl NodeDaemon {
                 last_ping = Instant::now();
             }
 
-            match js.recv::<ClientMsg>(Duration::from_millis(100)) {
+            let received = js.recv::<ClientMsg>(Duration::from_millis(100));
+            if matches!(&received, Ok(Some(_))) {
+                last_rx = Instant::now();
+            }
+            match received {
                 Ok(Some(ClientMsg::Welcome { approved, message })) => {
                     if approved {
                         self.set_link(&endpoint.display(), "approved", None, true);
@@ -412,7 +417,11 @@ impl NodeDaemon {
                     js.send(&ClientMsg::Pong { ts })?;
                 }
                 Ok(Some(ClientMsg::Pong { .. })) => {}
-                Ok(None) => {}
+                Ok(None) => {
+                    if last_rx.elapsed() >= Duration::from_secs(10) {
+                        anyhow::bail!("client control connection timed out");
+                    }
+                }
                 Err(err) => return Err(err),
             }
         }
