@@ -97,6 +97,14 @@ struct Slot {
     absent_since: Option<Instant>,
 }
 
+impl Slot {
+    /// Failed attaches and other error slots use an empty busid; a real
+    /// attachment always carries the local vhci busid, even when it owns port 0.
+    fn owns_port(&self) -> bool {
+        !self.busid.is_empty()
+    }
+}
+
 #[derive(Serialize)]
 struct ClientView {
     auto_approve: bool,
@@ -362,7 +370,7 @@ impl ClientDaemon {
     }
 
     fn remember_attachment(&self, key: &str, slot: &Slot) {
-        if slot.vhci_port == 0 {
+        if !slot.owns_port() {
             return;
         }
         {
@@ -816,8 +824,8 @@ impl ClientDaemon {
             // delay a device that just appeared on a different node.
             let requested = existing
                 .as_ref()
-                .map(|slot| slot.vhci_port)
-                .filter(|port| *port != 0);
+                .filter(|slot| slot.owns_port())
+                .map(|slot| slot.vhci_port);
             let this = Arc::clone(self);
             let worker_key = key.clone();
             let worker_port = port.clone();
@@ -1107,7 +1115,7 @@ impl ClientDaemon {
     }
 
     fn detach_slot(&self, key: &str, slot: &Slot) -> bool {
-        if slot.vhci_port == 0 {
+        if !slot.owns_port() {
             return true;
         }
         // The vhci port number can be reused by another node attachment. Only
@@ -1453,5 +1461,25 @@ mod tests {
     fn a_busy_port_is_only_attachable_when_we_own_it() {
         assert!(!port_ready(&port(true, true, false), false));
         assert!(port_ready(&port(true, true, false), true));
+    }
+
+    #[test]
+    fn vhci_port_zero_attachment_is_owned_but_error_slot_is_not() {
+        let mut slot = Slot {
+            vhci_port: 0,
+            busid: "3-1".into(),
+            devid: 0x0001_0003,
+            sockfd: 9,
+            device_key: "1-2:0627:0001:3:1:high-speed".into(),
+            vid_pid: "0627:0001".into(),
+            status: "attached".into(),
+            error: None,
+            next_attempt: None,
+            absent_since: None,
+        };
+        assert!(slot.owns_port());
+        slot.busid.clear();
+        slot.status = "error".into();
+        assert!(!slot.owns_port());
     }
 }
