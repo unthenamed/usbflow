@@ -1,4 +1,4 @@
-//! Server configuration (`usbflowd.toml`).
+//! Shared authentication and legacy server configuration types.
 
 use std::fmt;
 use std::fs;
@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::patterns::Acl;
 
@@ -75,7 +75,7 @@ pub struct Config {
     pub auth: AuthConfig,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Require clients to authenticate before speaking USB/IP.
@@ -83,11 +83,11 @@ pub struct AuthConfig {
     pub required: bool,
 
     /// Shared secret. Use a long random value, e.g. `openssl rand -hex 32`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
 
     /// Read the shared secret from this file instead of `token`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
 
     #[serde(default = "default_min_token")]

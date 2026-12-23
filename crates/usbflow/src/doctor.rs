@@ -1,4 +1,4 @@
-//! `usbflow doctor`: environment checks with actionable hints.
+//! Environment checks with actionable hints.
 
 use std::fs;
 use std::net::TcpListener;

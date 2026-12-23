@@ -1,4 +1,4 @@
-//! Client daemon configuration (`/etc/usbflow/client.toml`).
+//! Internal receiving-side configuration derived from `PeerConfig`.
 //!
 //! A *client* accepts control connections from nodes, shows them in its web
 //! dashboard and attaches the selected node ports to the local `vhci-hcd`.

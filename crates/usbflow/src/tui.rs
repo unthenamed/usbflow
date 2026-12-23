@@ -8,7 +8,7 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -33,7 +33,10 @@ use ratatui::{Frame, Terminal};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
+use crate::client::Endpoint;
+use crate::config::DEFAULT_MIN_TOKEN_LEN;
 use crate::control::PortState;
+use crate::peer_config::PeerConfig;
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(1500);
 const POST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,8 +46,7 @@ pub struct TuiOptions {
     pub node_url: String,
     pub client_url: String,
     pub refresh: Duration,
-    /// True when the endpoints point at a symmetric peer (`/send`, `/receive`).
-    pub peer: bool,
+    pub config_path: PathBuf,
 }
 
 /// Derive the send and receive role endpoints served by one peer dashboard.
@@ -76,7 +78,7 @@ pub fn url_from_listen(listen: &str) -> String {
     }
 }
 
-/// Read only `web_listen` from a node/client config so the TUI can derive the
+/// Read only `web_listen` from the peer config so the TUI can derive the
 /// dashboard URL without requiring the token file to be readable.
 pub fn web_url_from_config(path: &Path, default_url: &str) -> Result<String> {
     if !path.exists() {
@@ -376,6 +378,7 @@ struct ActionRequest {
 enum Screen {
     Node,
     Client,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -390,9 +393,463 @@ enum ClientPanel {
     Ports,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigField {
+    PeerId,
+    Name,
+    UsbipListen,
+    Advertise,
+    ControlListen,
+    Peers,
+    WebListen,
+    StateDir,
+    AutoApprove,
+    AutoAttach,
+    OfflineGrace,
+    RetryMs,
+    HandshakeTimeout,
+    MaxSessions,
+    SessionPoll,
+    Modprobe,
+    LogLevel,
+    AuthRequired,
+    AuthToken,
+    AuthTokenFile,
+    AuthMinLen,
+}
+
+const CONFIG_FIELDS: [ConfigField; 21] = [
+    ConfigField::PeerId,
+    ConfigField::Name,
+    ConfigField::UsbipListen,
+    ConfigField::Advertise,
+    ConfigField::ControlListen,
+    ConfigField::Peers,
+    ConfigField::WebListen,
+    ConfigField::StateDir,
+    ConfigField::AutoApprove,
+    ConfigField::AutoAttach,
+    ConfigField::OfflineGrace,
+    ConfigField::RetryMs,
+    ConfigField::HandshakeTimeout,
+    ConfigField::MaxSessions,
+    ConfigField::SessionPoll,
+    ConfigField::Modprobe,
+    ConfigField::LogLevel,
+    ConfigField::AuthRequired,
+    ConfigField::AuthToken,
+    ConfigField::AuthTokenFile,
+    ConfigField::AuthMinLen,
+];
+
+impl ConfigField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::PeerId => "Peer ID",
+            Self::Name => "Nama",
+            Self::UsbipListen => "USB/IP listen",
+            Self::Advertise => "Advertise",
+            Self::ControlListen => "Kontrol listen",
+            Self::Peers => "Peer tujuan",
+            Self::WebListen => "Web listen",
+            Self::StateDir => "State dir",
+            Self::AutoApprove => "Auto-approve",
+            Self::AutoAttach => "Auto-attach",
+            Self::OfflineGrace => "Offline grace (detik)",
+            Self::RetryMs => "Retry (ms)",
+            Self::HandshakeTimeout => "Handshake timeout (detik)",
+            Self::MaxSessions => "Max sessions",
+            Self::SessionPoll => "Poll sesi (detik)",
+            Self::Modprobe => "modprobe",
+            Self::LogLevel => "Log level",
+            Self::AuthRequired => "Auth wajib",
+            Self::AuthToken => "Auth token",
+            Self::AuthTokenFile => "Auth token file",
+            Self::AuthMinLen => "Token min len",
+        }
+    }
+
+    fn is_bool(self) -> bool {
+        matches!(
+            self,
+            Self::AutoApprove | Self::AutoAttach | Self::Modprobe | Self::AuthRequired
+        )
+    }
+
+    fn is_secret(self) -> bool {
+        matches!(self, Self::AuthToken)
+    }
+
+    fn prompt(self) -> String {
+        let suffix = match self {
+            Self::AuthToken => " (kosongkan untuk menghapus)",
+            Self::AuthTokenFile => " (kosongkan untuk memakai token inline)",
+            Self::Peers => " (pisahkan dengan koma/spasi)",
+            Self::Advertise => " (kosong = otomatis dari IP koneksi)",
+            Self::LogLevel => " (error|warn|info|debug|trace, kosong = info)",
+            _ => "",
+        };
+        format!("{}{suffix}", self.label())
+    }
+
+    fn display(self, cfg: &PeerConfig) -> String {
+        match self {
+            Self::PeerId => cfg.peer_id.clone().unwrap_or_else(|| cfg.peer_id()),
+            Self::Name => cfg.name.clone().unwrap_or_else(|| cfg.name()),
+            Self::UsbipListen => cfg.usbip_listen.clone(),
+            Self::Advertise => cfg
+                .advertise
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "(otomatis)".into()),
+            Self::ControlListen => cfg.control_listen.clone(),
+            Self::Peers => {
+                if cfg.peers.is_empty() {
+                    "(tidak ada)".into()
+                } else {
+                    cfg.peers.join(", ")
+                }
+            }
+            Self::WebListen => cfg.web_listen.clone(),
+            Self::StateDir => cfg.state_dir.display().to_string(),
+            Self::AutoApprove => on_off(cfg.auto_approve),
+            Self::AutoAttach => on_off(cfg.auto_attach),
+            Self::OfflineGrace => cfg.offline_grace_secs.to_string(),
+            Self::RetryMs => cfg.retry_ms.to_string(),
+            Self::HandshakeTimeout => cfg.handshake_timeout_secs.to_string(),
+            Self::MaxSessions => cfg.max_sessions.to_string(),
+            Self::SessionPoll => cfg.session_poll_secs.to_string(),
+            Self::Modprobe => on_off(cfg.modprobe),
+            Self::LogLevel => cfg
+                .log_level
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "info (default)".into()),
+            Self::AuthRequired => on_off(cfg.auth.required),
+            Self::AuthToken => {
+                if cfg.auth.token.is_some() {
+                    "••••••••".into()
+                } else {
+                    "(tidak diset)".into()
+                }
+            }
+            Self::AuthTokenFile => cfg
+                .auth
+                .token_file
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(tidak diset)".into()),
+            Self::AuthMinLen => cfg.auth.min_token_len.to_string(),
+        }
+    }
+
+    fn edit_value(self, cfg: &PeerConfig) -> String {
+        match self {
+            Self::PeerId => cfg.peer_id.clone().unwrap_or_else(|| cfg.peer_id()),
+            Self::Name => cfg.name.clone().unwrap_or_else(|| cfg.name()),
+            Self::UsbipListen => cfg.usbip_listen.clone(),
+            Self::Advertise => cfg.advertise.clone().unwrap_or_default(),
+            Self::ControlListen => cfg.control_listen.clone(),
+            Self::Peers => cfg.peers.join(", "),
+            Self::WebListen => cfg.web_listen.clone(),
+            Self::StateDir => cfg.state_dir.display().to_string(),
+            Self::OfflineGrace => cfg.offline_grace_secs.to_string(),
+            Self::RetryMs => cfg.retry_ms.to_string(),
+            Self::HandshakeTimeout => cfg.handshake_timeout_secs.to_string(),
+            Self::MaxSessions => cfg.max_sessions.to_string(),
+            Self::SessionPoll => cfg.session_poll_secs.to_string(),
+            Self::LogLevel => cfg.log_level.clone().unwrap_or_default(),
+            Self::AuthToken => cfg.auth.token.clone().unwrap_or_default(),
+            Self::AuthTokenFile => cfg
+                .auth
+                .token_file
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            Self::AuthMinLen => cfg.auth.min_token_len.to_string(),
+            Self::AutoApprove | Self::AutoAttach | Self::Modprobe | Self::AuthRequired => {
+                String::new()
+            }
+        }
+    }
+
+    fn toggle(self, cfg: &mut PeerConfig) -> bool {
+        match self {
+            Self::AutoApprove => {
+                cfg.auto_approve = !cfg.auto_approve;
+                true
+            }
+            Self::AutoAttach => {
+                cfg.auto_attach = !cfg.auto_attach;
+                true
+            }
+            Self::Modprobe => {
+                cfg.modprobe = !cfg.modprobe;
+                true
+            }
+            Self::AuthRequired => {
+                cfg.auth.required = !cfg.auth.required;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn apply(self, cfg: &mut PeerConfig, raw: &str) -> Result<(), String> {
+        let value = raw.trim();
+        match self {
+            Self::PeerId => {
+                if value.len() > 64
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                {
+                    return Err(
+                        "Peer ID harus 1-64 karakter [A-Za-z0-9._-] atau kosong untuk hostname"
+                            .into(),
+                    );
+                }
+                cfg.peer_id = non_empty(value);
+                Ok(())
+            }
+            Self::Name => {
+                cfg.name = non_empty(value);
+                Ok(())
+            }
+            Self::UsbipListen => set_socket_addr(&mut cfg.usbip_listen, value, "USB/IP listen"),
+            Self::Advertise => {
+                if value.is_empty() {
+                    cfg.advertise = None;
+                    Ok(())
+                } else {
+                    Endpoint::parse(value)
+                        .map_err(|err| format!("advertise tidak valid: {err:#}"))?;
+                    cfg.advertise = Some(value.to_string());
+                    Ok(())
+                }
+            }
+            Self::ControlListen => {
+                set_socket_addr(&mut cfg.control_listen, value, "Kontrol listen")
+            }
+            Self::Peers => {
+                let mut peers = Vec::new();
+                for part in value.split(|c: char| c == ',' || c.is_whitespace()) {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let endpoint = Endpoint::parse(part)
+                        .map_err(|err| format!("peer {part:?} tidak valid: {err:#}"))?;
+                    let shown = endpoint.display();
+                    if !peers.contains(&shown) {
+                        peers.push(shown);
+                    }
+                }
+                cfg.peers = peers;
+                Ok(())
+            }
+            Self::WebListen => set_socket_addr(&mut cfg.web_listen, value, "Web listen"),
+            Self::StateDir => {
+                if value.is_empty() {
+                    return Err("State dir tidak boleh kosong".into());
+                }
+                cfg.state_dir = PathBuf::from(value);
+                Ok(())
+            }
+            Self::OfflineGrace => {
+                cfg.offline_grace_secs = parse_u64(value, "Offline grace", false)?;
+                Ok(())
+            }
+            Self::RetryMs => {
+                cfg.retry_ms = parse_u64(value, "Retry", true)?;
+                Ok(())
+            }
+            Self::HandshakeTimeout => {
+                cfg.handshake_timeout_secs = parse_u64(value, "Handshake timeout", true)?;
+                Ok(())
+            }
+            Self::MaxSessions => {
+                cfg.max_sessions = parse_usize(value, "Max sessions", true)?;
+                Ok(())
+            }
+            Self::SessionPoll => {
+                cfg.session_poll_secs = parse_u64(value, "Poll sesi", true)?;
+                Ok(())
+            }
+            Self::LogLevel => {
+                let level = value.to_ascii_lowercase();
+                if level.is_empty() {
+                    cfg.log_level = None;
+                    return Ok(());
+                }
+                if !matches!(
+                    level.as_str(),
+                    "error" | "warn" | "info" | "debug" | "trace"
+                ) {
+                    return Err("Log level harus error, warn, info, debug, atau trace".into());
+                }
+                cfg.log_level = Some(level);
+                Ok(())
+            }
+            Self::AuthToken => {
+                if value.is_empty() {
+                    cfg.auth.token = None;
+                } else {
+                    let min = DEFAULT_MIN_TOKEN_LEN.max(cfg.auth.min_token_len);
+                    if value.len() < min {
+                        return Err(format!(
+                            "Auth token terlalu pendek ({} < {min} byte); gunakan `openssl rand -hex 32`",
+                            value.len()
+                        ));
+                    }
+                    cfg.auth.token = Some(value.to_string());
+                    cfg.auth.token_file = None;
+                }
+                Ok(())
+            }
+            Self::AuthTokenFile => {
+                if value.is_empty() {
+                    cfg.auth.token_file = None;
+                } else {
+                    cfg.auth.token_file = Some(PathBuf::from(value));
+                    cfg.auth.token = None;
+                }
+                Ok(())
+            }
+            Self::AuthMinLen => {
+                let min = parse_usize(value, "Token min len", true)?;
+                if min < DEFAULT_MIN_TOKEN_LEN {
+                    return Err(format!(
+                        "Token min len harus minimal {DEFAULT_MIN_TOKEN_LEN}"
+                    ));
+                }
+                cfg.auth.min_token_len = min;
+                Ok(())
+            }
+            Self::AutoApprove | Self::AutoAttach | Self::Modprobe | Self::AuthRequired => {
+                Err("gunakan Space/Enter untuk mengubah pilihan on/off".into())
+            }
+        }
+    }
+}
+
+fn on_off(value: bool) -> String {
+    if value {
+        "on".into()
+    } else {
+        "off".into()
+    }
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+fn set_socket_addr(slot: &mut String, value: &str, label: &str) -> Result<(), String> {
+    value
+        .parse::<SocketAddr>()
+        .map_err(|_| format!("{label} harus berupa IP:port, mis. 10.8.0.1:3241"))?;
+    *slot = value.to_string();
+    Ok(())
+}
+
+fn parse_u64(value: &str, label: &str, positive: bool) -> Result<u64, String> {
+    let number: u64 = value
+        .parse()
+        .map_err(|_| format!("{label} harus berupa angka bulat"))?;
+    if positive && number == 0 {
+        return Err(format!("{label} harus lebih dari 0"));
+    }
+    Ok(number)
+}
+
+fn parse_usize(value: &str, label: &str, positive: bool) -> Result<usize, String> {
+    let number: usize = value
+        .parse()
+        .map_err(|_| format!("{label} harus berupa angka bulat"))?;
+    if positive && number == 0 {
+        return Err(format!("{label} harus lebih dari 0"));
+    }
+    Ok(number)
+}
+
+struct ConfigEditor {
+    path: PathBuf,
+    draft: PeerConfig,
+    exists: bool,
+    dirty: bool,
+    warning: Option<String>,
+    selection: usize,
+}
+
+impl ConfigEditor {
+    fn load(path: PathBuf) -> Self {
+        if !path.exists() {
+            return Self {
+                path,
+                draft: PeerConfig::default(),
+                exists: false,
+                dirty: false,
+                warning: None,
+                selection: 0,
+            };
+        }
+        match PeerConfig::load_unchecked(&path) {
+            Ok(draft) => Self {
+                path,
+                draft,
+                exists: true,
+                dirty: false,
+                warning: None,
+                selection: 0,
+            },
+            Err(err) => Self {
+                path,
+                draft: PeerConfig::default(),
+                exists: false,
+                dirty: false,
+                warning: Some(format!("config tidak bisa dibaca: {err:#}")),
+                selection: 0,
+            },
+        }
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        self.draft
+            .save(&self.path)
+            .map_err(|err| format!("{err:#}"))?;
+        self.exists = true;
+        self.dirty = false;
+        self.warning = None;
+        Ok(())
+    }
+
+    fn status(&self) -> &'static str {
+        if self.dirty {
+            "belum disimpan"
+        } else if !self.exists {
+            "belum ada file"
+        } else {
+            "tersimpan"
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputTarget {
+    AddPeer,
+    Config(ConfigField),
+}
+
+#[derive(Clone)]
 struct InputState {
-    prompt: &'static str,
+    prompt: String,
     value: String,
+    secret: bool,
+    target: InputTarget,
 }
 
 struct Flash {
@@ -405,6 +862,7 @@ struct App {
     node_endpoint: HttpEndpoint,
     client_endpoint: HttpEndpoint,
     peer: bool,
+    editor: ConfigEditor,
     node: Remote<NodeSnapshot>,
     client: Remote<ClientSnapshot>,
     screen: Screen,
@@ -420,14 +878,24 @@ struct App {
 }
 
 impl App {
-    fn new(node_endpoint: HttpEndpoint, client_endpoint: HttpEndpoint, peer: bool) -> Self {
+    fn new(
+        node_endpoint: HttpEndpoint,
+        client_endpoint: HttpEndpoint,
+        editor: ConfigEditor,
+    ) -> Self {
+        let initial_screen = if editor.exists && editor.warning.is_none() {
+            Screen::Node
+        } else {
+            Screen::Settings
+        };
         Self {
             node_endpoint,
             client_endpoint,
-            peer,
+            peer: true,
+            editor,
             node: Remote::default(),
             client: Remote::default(),
-            screen: Screen::Node,
+            screen: initial_screen,
             node_panel: NodePanel::Ports,
             client_panel: ClientPanel::Nodes,
             node_port_sel: 0,
@@ -555,6 +1023,14 @@ impl App {
                 self.screen = Screen::Client;
                 return false;
             }
+            KeyCode::Char('3') => {
+                self.screen = Screen::Settings;
+                return false;
+            }
+            KeyCode::Char('s') => {
+                self.save_config();
+                return false;
+            }
             KeyCode::Char('r') => {
                 force_node.store(true, Ordering::Relaxed);
                 force_client.store(true, Ordering::Relaxed);
@@ -578,6 +1054,7 @@ impl App {
                             ClientPanel::Ports => ClientPanel::Nodes,
                         };
                     }
+                    Screen::Settings => {}
                 }
                 return false;
             }
@@ -587,29 +1064,95 @@ impl App {
         match self.screen {
             Screen::Node => self.handle_node_key(code, action_tx),
             Screen::Client => self.handle_client_key(code, action_tx),
+            Screen::Settings => self.handle_settings_key(code),
         }
         false
     }
 
     fn submit_input(&mut self, input: InputState, action_tx: &Sender<ActionRequest>) {
-        let value = input.value.trim().to_string();
-        if value.is_empty() {
-            self.set_flash("endpoint tidak boleh kosong", true);
-            return;
+        match input.target {
+            InputTarget::AddPeer => {
+                let value = input.value.trim().to_string();
+                if value.is_empty() {
+                    self.set_flash("endpoint tidak boleh kosong", true);
+                    return;
+                }
+                if let Err(err) = Endpoint::parse(&value) {
+                    self.set_flash(format!("endpoint tidak valid: {err:#}"), true);
+                    return;
+                }
+                let target = "peer tujuan";
+                let request = ActionRequest {
+                    endpoint: self.node_endpoint.clone(),
+                    path: "/api/clients",
+                    body: serde_json::json!({ "action": "add", "endpoint": value }),
+                    error_label: format!("tambah {target}"),
+                    success: format!("{target} {value} ditambahkan"),
+                };
+                self.dispatch(action_tx, request);
+            }
+            InputTarget::Config(field) => match field.apply(&mut self.editor.draft, &input.value) {
+                Ok(()) => {
+                    self.editor.dirty = true;
+                    self.set_flash(
+                        format!("{} diperbarui (tekan s untuk simpan)", field.label()),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    self.set_flash(err, true);
+                    self.input = Some(input);
+                }
+            },
         }
-        if let Err(err) = crate::client::Endpoint::parse(&value) {
-            self.set_flash(format!("endpoint tidak valid: {err:#}"), true);
-            return;
+    }
+
+    fn save_config(&mut self) {
+        match self.editor.save() {
+            Ok(()) => {
+                let path = self.editor.path.display().to_string();
+                self.set_flash(
+                    format!("config disimpan ke {path} (restart daemon untuk menerapkan)"),
+                    false,
+                );
+            }
+            Err(err) => self.set_flash(format!("gagal menyimpan config: {err}"), true),
         }
-        let target = if self.peer { "peer tujuan" } else { "client" };
-        let request = ActionRequest {
-            endpoint: self.node_endpoint.clone(),
-            path: "/api/clients",
-            body: serde_json::json!({ "action": "add", "endpoint": value }),
-            error_label: format!("tambah {target}"),
-            success: format!("{target} {value} ditambahkan"),
-        };
-        self.dispatch(action_tx, request);
+    }
+
+    fn handle_settings_key(&mut self, code: KeyCode) {
+        let len = CONFIG_FIELDS.len();
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.editor.selection = move_selection(self.editor.selection, len, -1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.editor.selection = move_selection(self.editor.selection, len, 1);
+            }
+            KeyCode::Home => self.editor.selection = 0,
+            KeyCode::End => self.editor.selection = len.saturating_sub(1),
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                let field = CONFIG_FIELDS[self.editor.selection.min(len - 1)];
+                if field.is_bool() {
+                    if field.toggle(&mut self.editor.draft) {
+                        self.editor.dirty = true;
+                        let value = field.display(&self.editor.draft);
+                        self.set_flash(
+                            format!("{}: {value} (tekan s untuk simpan)", field.label()),
+                            false,
+                        );
+                    }
+                } else {
+                    self.input = Some(InputState {
+                        prompt: field.prompt(),
+                        value: field.edit_value(&self.editor.draft),
+                        secret: field.is_secret(),
+                        target: InputTarget::Config(field),
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 
     fn toggle_auto_approve(&mut self, action_tx: &Sender<ActionRequest>) {
@@ -698,8 +1241,10 @@ impl App {
                             "Endpoint client (host:port), mis. 10.8.0.2:3241"
                         };
                         self.input = Some(InputState {
-                            prompt,
+                            prompt: prompt.into(),
                             value: String::new(),
+                            secret: false,
+                            target: InputTarget::AddPeer,
                         });
                     }
                     KeyCode::Char('d') | KeyCode::Delete => {
@@ -990,7 +1535,11 @@ pub fn run(options: TuiOptions) -> Result<()> {
     )?;
     spawn_action_worker(action_rx, event_tx)?;
 
-    let mut app = App::new(node_endpoint, client_endpoint, options.peer);
+    let editor = ConfigEditor::load(options.config_path);
+    let mut app = App::new(node_endpoint, client_endpoint, editor);
+    if let Some(warning) = app.editor.warning.clone() {
+        app.set_flash(warning, true);
+    }
     loop {
         while let Ok(event) = event_rx.try_recv() {
             let was_action = matches!(event, Event::Action(_));
@@ -1103,27 +1652,28 @@ fn draw(frame: &mut Frame, app: &App) {
     match app.screen {
         Screen::Node => render_node_screen(frame, body, app),
         Screen::Client => render_client_screen(frame, body, app),
+        Screen::Settings => render_settings_screen(frame, body, app),
     }
     if app.help {
         render_help(frame, area, app.peer);
     }
     if let Some(input) = &app.input {
-        render_input(frame, area, input, app.peer);
+        render_input(frame, area, input);
     }
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let tab = |label: &'static str, active: bool| {
+    let tab = |label: &str, active: bool| {
         if active {
             Span::styled(
-                label,
+                label.to_string(),
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::styled(label, Style::default().fg(Color::Gray))
+            Span::styled(label.to_string(), Style::default().fg(Color::Gray))
         }
     };
     let (node_text, node_style) = connection_badge(&app.node);
@@ -1145,6 +1695,15 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         tab(node_label, app.screen == Screen::Node),
         Span::raw(" "),
         tab(client_label, app.screen == Screen::Client),
+        Span::raw(" "),
+        tab(
+            if app.editor.dirty {
+                "[3] Atur*"
+            } else {
+                "[3] Atur"
+            },
+            app.screen == Screen::Settings,
+        ),
         Span::raw("  │  "),
         Span::styled(node_role, muted()),
         Span::styled(node_text, node_style),
@@ -1664,6 +2223,60 @@ fn render_client_detail(frame: &mut Frame, area: Rect, app: &App, snapshot: &Cli
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+fn render_settings_screen(frame: &mut Frame, area: Rect, app: &App) {
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(8),
+        Constraint::Length(2),
+    ])
+    .split(area);
+    render_summary_line(
+        frame,
+        chunks[0],
+        format!(
+            "pengaturan  {}  [{}]",
+            app.editor.path.display(),
+            app.editor.status()
+        ),
+        app.editor.warning.as_deref(),
+    );
+    render_config_fields(frame, chunks[1], app);
+    render_footer(frame, chunks[2], app);
+}
+
+fn render_config_fields(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style(true))
+        .title(" Semua pengaturan peer — Enter/Space ubah, s simpan ");
+    let header = Row::new(vec!["SETELAN", "NILAI"]).style(muted().add_modifier(Modifier::BOLD));
+    let rows: Vec<Row> = CONFIG_FIELDS
+        .iter()
+        .map(|field| {
+            let value = field.display(&app.editor.draft);
+            let value_style = if field.is_bool() {
+                yes_style(value == "on")
+            } else if value == "(tidak diset)" || value == "(tidak ada)" {
+                muted()
+            } else {
+                Style::default()
+            };
+            Row::new(vec![
+                Cell::from(field.label()),
+                Cell::from(value).style(value_style),
+            ])
+        })
+        .collect();
+    let table = Table::new(rows, [Constraint::Length(28), Constraint::Min(20)])
+        .header(header)
+        .block(block)
+        .column_spacing(2)
+        .row_highlight_style(highlight_style(true));
+    let mut state = TableState::default();
+    state.select(Some(app.editor.selection));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
 fn render_unavailable(frame: &mut Frame, area: Rect, role: &str, url: &str, error: Option<&str>) {
     let mut lines = vec![
         Line::from(Span::styled(
@@ -1720,6 +2333,9 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         (Screen::Client, _, ClientPanel::Ports) => {
             "↑↓ pilih · Space attach on/off · Tab panel · t auto-approve · ? · q keluar"
         }
+        (Screen::Settings, _, _) => {
+            "↑↓ pilih · Enter/Space ubah · s simpan config · 1/2/3 layar · ? bantuan · q keluar"
+        }
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(hints, muted()))),
@@ -1745,7 +2361,7 @@ fn render_help(frame: &mut Frame, area: Rect, peer: bool) {
     let target = if peer { "Peer tujuan" } else { "Client" };
     let remote = if peer { "peer" } else { "node" };
     let width = area.width.saturating_sub(4).clamp(40, 82);
-    let height = area.height.saturating_sub(2).clamp(10, 22);
+    let height = area.height.saturating_sub(2).clamp(10, 28);
     let rect = centered_rect(area, width, height);
     let lines = vec![
         Line::from(Span::styled(
@@ -1753,11 +2369,14 @@ fn render_help(frame: &mut Frame, area: Rect, peer: bool) {
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Line::from("  q / Ctrl-C        keluar"),
-        Line::from(format!("  1 / 2             layar {send} / {receive}")),
-        Line::from("  Tab / Shift-Tab   pindah fokus panel"),
+        Line::from(format!(
+            "  1 / 2 / 3         layar {send} / {receive} / Pengaturan"
+        )),
+        Line::from("  s                 simpan semua pengaturan ke file config"),
+        Line::from("  Tab / Shift-Tab   pindah fokus panel (layar Kirim/Terima)"),
         Line::from("  ↑↓ / j k          pindah pilihan"),
         Line::from("  r                 segarkan sekarang"),
-        Line::from("  t                 toggle auto-approve"),
+        Line::from("  t                 toggle auto-approve peer"),
         Line::from("  ?                 tutup bantuan"),
         Line::from(""),
         Line::from(Span::styled(
@@ -1784,6 +2403,13 @@ fn render_help(frame: &mut Frame, area: Rect, peer: bool) {
             "  {remote}: d                detach semua device {remote}"
         )),
         Line::from("  Port: Space / Enter    aktif/nonaktifkan auto-attach port"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Layar Pengaturan",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  Enter / Space     ubah setelan / toggle on-off"),
+        Line::from("  s                 validasi lalu simpan ke file config"),
     ];
     frame.render_widget(Clear, rect);
     let block = Block::default()
@@ -1796,24 +2422,28 @@ fn render_help(frame: &mut Frame, area: Rect, peer: bool) {
     frame.render_widget(paragraph, rect);
 }
 
-fn render_input(frame: &mut Frame, area: Rect, input: &InputState, peer: bool) {
+fn render_input(frame: &mut Frame, area: Rect, input: &InputState) {
     let width = area.width.saturating_sub(4).clamp(32, 76);
     let rect = centered_rect(area, width, 4);
     frame.render_widget(Clear, rect);
-    let title = if peer {
-        " Tambah peer tujuan "
-    } else {
-        " Tambah client endpoint "
+    let title = match input.target {
+        InputTarget::AddPeer => " Tambah peer tujuan ",
+        InputTarget::Config(_) => " Ubah setelan ",
     };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
         .title(title);
+    let shown = if input.secret {
+        "•".repeat(input.value.chars().count())
+    } else {
+        input.value.clone()
+    };
     let lines = vec![
-        Line::from(Span::styled(input.prompt, muted())),
+        Line::from(Span::styled(input.prompt.as_str(), muted())),
         Line::from(vec![
             Span::styled("> ", Style::default().fg(Color::Cyan)),
-            Span::raw(input.value.as_str()),
+            Span::raw(shown),
             Span::styled("█", Style::default().fg(Color::Cyan)),
         ]),
     ];
@@ -1986,6 +2616,142 @@ mod tests {
                 .vhci_port,
             3
         );
+    }
+
+    #[test]
+    fn config_editor_starts_and_saves_all_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("etc").join("peer.toml");
+        let editor = ConfigEditor::load(path.clone());
+        assert!(!editor.exists);
+        assert_eq!(editor.status(), "belum ada file");
+        let send = HttpEndpoint::parse("http://127.0.0.1:8080/send").unwrap();
+        let receive = HttpEndpoint::parse("http://127.0.0.1:8080/receive").unwrap();
+        let app = App::new(send, receive, editor);
+        assert!(matches!(app.screen, Screen::Settings));
+
+        let token_path = dir.path().join("token");
+        fs::write(&token_path, "0123456789abcdef0123456789abcdef\n").unwrap();
+        let mut editor = ConfigEditor::load(path.clone());
+        ConfigField::PeerId
+            .apply(&mut editor.draft, "rumah")
+            .unwrap();
+        ConfigField::Name
+            .apply(&mut editor.draft, "Laptop Rumah")
+            .unwrap();
+        ConfigField::UsbipListen
+            .apply(&mut editor.draft, "10.8.0.1:3240")
+            .unwrap();
+        ConfigField::Advertise
+            .apply(&mut editor.draft, "10.8.0.1:3240")
+            .unwrap();
+        ConfigField::ControlListen
+            .apply(&mut editor.draft, "10.8.0.1:3241")
+            .unwrap();
+        ConfigField::Peers
+            .apply(&mut editor.draft, "10.8.0.2:3241, 10.8.0.3:3241")
+            .unwrap();
+        ConfigField::WebListen
+            .apply(&mut editor.draft, "127.0.0.1:8080")
+            .unwrap();
+        ConfigField::StateDir
+            .apply(
+                &mut editor.draft,
+                &dir.path().join("state").display().to_string(),
+            )
+            .unwrap();
+        assert!(ConfigField::AutoApprove.toggle(&mut editor.draft));
+        assert!(ConfigField::AutoAttach.toggle(&mut editor.draft));
+        assert!(ConfigField::Modprobe.toggle(&mut editor.draft));
+        ConfigField::OfflineGrace
+            .apply(&mut editor.draft, "9")
+            .unwrap();
+        ConfigField::RetryMs
+            .apply(&mut editor.draft, "250")
+            .unwrap();
+        ConfigField::HandshakeTimeout
+            .apply(&mut editor.draft, "7")
+            .unwrap();
+        ConfigField::MaxSessions
+            .apply(&mut editor.draft, "8")
+            .unwrap();
+        ConfigField::SessionPoll
+            .apply(&mut editor.draft, "3")
+            .unwrap();
+        ConfigField::LogLevel
+            .apply(&mut editor.draft, "debug")
+            .unwrap();
+        ConfigField::AuthTokenFile
+            .apply(&mut editor.draft, &token_path.display().to_string())
+            .unwrap();
+        ConfigField::AuthMinLen
+            .apply(&mut editor.draft, "24")
+            .unwrap();
+        assert!(ConfigField::AuthRequired.toggle(&mut editor.draft));
+        assert!(ConfigField::AuthRequired.toggle(&mut editor.draft));
+        editor.dirty = true;
+        editor.save().unwrap();
+        assert!(editor.exists);
+        assert!(!editor.dirty);
+        assert_eq!(editor.status(), "tersimpan");
+
+        let loaded = PeerConfig::load(&path).unwrap();
+        assert_eq!(loaded.peer_id(), "rumah");
+        assert_eq!(loaded.name(), "Laptop Rumah");
+        assert_eq!(loaded.usbip_listen, "10.8.0.1:3240");
+        assert_eq!(loaded.advertise.as_deref(), Some("10.8.0.1:3240"));
+        assert_eq!(loaded.control_listen, "10.8.0.1:3241");
+        assert_eq!(loaded.peers, ["10.8.0.2:3241", "10.8.0.3:3241"]);
+        assert_eq!(loaded.web_listen, "127.0.0.1:8080");
+        assert_eq!(loaded.state_dir, dir.path().join("state"));
+        assert!(!loaded.auto_approve);
+        assert!(!loaded.auto_attach);
+        assert_eq!(loaded.offline_grace_secs, 9);
+        assert_eq!(loaded.retry_ms, 250);
+        assert_eq!(loaded.handshake_timeout_secs, 7);
+        assert_eq!(loaded.max_sessions, 8);
+        assert_eq!(loaded.session_poll_secs, 3);
+        assert!(!loaded.modprobe);
+        assert_eq!(loaded.log_level.as_deref(), Some("debug"));
+        assert_eq!(
+            loaded.auth.token_file.as_deref(),
+            Some(token_path.as_path())
+        );
+        assert_eq!(loaded.auth.min_token_len, 24);
+    }
+
+    #[test]
+    fn config_fields_reject_invalid_values_and_handle_secrets() {
+        let mut cfg = PeerConfig::default();
+        assert!(ConfigField::UsbipListen
+            .apply(&mut cfg, "not-an-address")
+            .is_err());
+        assert!(ConfigField::Peers
+            .apply(&mut cfg, "10.8.0.1:3241, bad:port")
+            .is_err());
+        assert!(ConfigField::RetryMs.apply(&mut cfg, "0").is_err());
+        assert!(ConfigField::LogLevel.apply(&mut cfg, "verbose").is_err());
+        assert!(
+            ConfigField::AuthToken.apply(&mut cfg, "too-short").is_err()
+                || cfg.validate_structure().is_err()
+        );
+        assert!(ConfigField::AuthMinLen.apply(&mut cfg, "8").is_err());
+
+        ConfigField::AuthTokenFile
+            .apply(&mut cfg, "/etc/usbflow/token")
+            .unwrap();
+        assert!(cfg.auth.token_file.is_some());
+        ConfigField::AuthToken
+            .apply(&mut cfg, "0123456789abcdef0123456789abcdef")
+            .unwrap();
+        assert!(cfg.auth.token_file.is_none());
+        assert!(cfg.auth.token.is_some());
+        assert_eq!(ConfigField::AuthToken.display(&cfg), "••••••••");
+        ConfigField::AuthTokenFile
+            .apply(&mut cfg, "/etc/usbflow/token")
+            .unwrap();
+        assert!(cfg.auth.token.is_none());
+        assert!(cfg.auth.token_file.is_some());
     }
 
     #[test]

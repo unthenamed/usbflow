@@ -1,4 +1,4 @@
-//! Node daemon configuration (`/etc/usbflow/node.toml`).
+//! Internal sending-side configuration derived from `PeerConfig`.
 //!
 //! A *node* owns physical USB ports. It keeps the selected busids armed in the
 //! kernel stub driver, publishes their state to one or more clients and serves

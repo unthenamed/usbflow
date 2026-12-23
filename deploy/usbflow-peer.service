@@ -6,13 +6,13 @@
 #   sudo systemctl enable --now usbflow-peer
 
 [Unit]
-Description=usbflow peer (symmetric USB port sender/receiver)
+Description=usbflow (symmetric USB port sender/receiver)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/usbflow peer run --config /etc/usbflow/peer.toml
+ExecStart=/usr/local/bin/usbflow --config /etc/usbflow/peer.toml
 Restart=on-failure
 RestartSec=2s
 

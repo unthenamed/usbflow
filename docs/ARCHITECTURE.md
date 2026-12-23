@@ -30,7 +30,7 @@ Ini juga arsitektur yang dipakai `usbipd`/`usbip` referensi; usbflow menggantika
 ## 2. Alur handshake
 
 ```
-Client (usbflow client)                            Server (usbflow server)
+Peer receive side                                   Peer send side
       │                                                   │
       │ TCP connect ─────────────────────────────────────►│
       │                                                   │  cek max_sessions
@@ -196,7 +196,7 @@ Shutdown (SIGINT/SIGTERM):
 3. `shutdown_all()` meng-unbind semua device `managed` (jika `auto_unbind`);
 4. state disimpan kosong; driver asli dipulihkan.
 
-Jika daemon crash setelah handoff, kernel tetap memegang socket dan sesi USB/IP bisa bertahan. Device tetap tercatat di state; saat daemon start lagi, state direkonsiliasi. Monitor sesi baru tidak otomatis dibuat untuk sesi lama — jalankan `usbflow unbind <busid>` bila perlu. (Roadmap: adopsi sesi lama.)
+Jika daemon crash setelah handoff, kernel tetap memegang socket dan sesi USB/IP bisa bertahan. Device tetap tercatat di state; saat daemon start lagi, state direkonsiliasi. Monitor sesi baru tidak otomatis dibuat untuk sesi lama — lepaskan lewat TUI/dashboard atau restart sesi USB/IP. (Roadmap: adopsi sesi lama.)
 
 ## 7. Autentikasi
 
@@ -275,7 +275,7 @@ Ditulis atomik (`tmp` + `rename`, mode `0600`). Karena berada di `/run`, state h
 
 ## 10. Mode v2: peer simetris dan identitas port fisik
 
-Mode klasik (bagian 1–9) memilih **device** lewat busid saat import. Mode v2 memindahkan keputusan ke **port fisik** supaya device yang dicabut/colok atau berganti mode tetap tertangkap. Bentuk utama v2 adalah **peer simetris** (`usbflow peer`): setiap instance menjalankan sisi kirim (port manager + USB/IP server + link kontrol keluar) dan sisi terima (listener kontrol + approval + attach vhci) dalam satu proses, satu config `peer.toml`, satu state directory, dan satu dashboard/TUI. Subcommand lama `usbflow node`, `usbflow client`, `usbflow both`, dan `usbflow server` tetap ada untuk kompatibilitas; catatan di bagian ini tentang "node" dan "client" berlaku sebagai dua sisi internal peer.
+Mode klasik (bagian 1–9) memilih **device** lewat busid saat import. Mode v2 memindahkan keputusan ke **port fisik** supaya device yang dicabut/colok atau berganti mode tetap tertangkap. Satu-satunya mode operasional sekarang adalah **peer simetris**: menjalankan `usbflow` tanpa subcommand akan langsung menyalakan sisi kirim (port manager + USB/IP server + link kontrol keluar) dan sisi terima (listener kontrol + approval + attach vhci) dalam satu proses, satu config `peer.toml`, satu state directory, dan satu dashboard/TUI. Subcommand lama (`node`, `client`, `both`, `server`, dan CLI klasik) sudah dihapus; istilah "node" dan "client" di bagian ini hanya nama internal dua sisi peer.
 
 ### 10.0 Peer simetris
 
@@ -297,7 +297,7 @@ Port root hub selalu ada, bahkan saat kosong:
 /sys/bus/usb/devices/usb1/1-0:1.0/usb1-port3   -> busid 1-3
 ```
 
-`usbflow node` meng-enumerasi direktori `usb<N>-port<M>` (butuh `-L`/canonicalize karena entri `/sys/bus/usb/devices` adalah symlink) dan menampilkan port kosong di dashboard. Saat user mencentang port:
+Sisi kirim peer meng-enumerasi direktori `usb<N>-port<M>` (butuh `-L`/canonicalize karena entri `/sys/bus/usb/devices` adalah symlink) dan menampilkan port kosong di dashboard. Saat user mencentang port:
 
 ```bash
 echo "add 1-3" > /sys/bus/usb/drivers/usbip-host/match_busid
@@ -369,9 +369,11 @@ Default bind `127.0.0.1`. Bila dashboard diekspos ke VPN, lindungi dengan firewa
 
 Peer simetris menyajikan kedua tabel di atas dalam satu listener: dashboard utama di `/`, state gabungan di `/api/state`, dan rute peran di bawah `/send` (sisi kirim) serta `/receive` (sisi terima).
 
-### 10.5 TUI
+### 10.5 TUI dan editor config
 
-`usbflow tui` adalah program terminal (ratatui + crossterm) yang menjadi **client HTTP** dari endpoint dashboard di atas, bukan daemon ketiga. URL default diturunkan dari `web_listen` di `peer.toml` (atau `node.toml`/`client.toml` untuk mode lama; alamat unspecified `0.0.0.0`/`::` dipetakan ke loopback). Untuk peer, TUI memetakan satu URL dasar menjadi `.../send` dan `.../receive`; bisa dioverride dengan `--peer-url` (atau `--node-url`/`--client-url` untuk mode lama, mis. lewat SSH tunnel).
+`usbflow tui` adalah program terminal (ratatui + crossterm) yang menjadi **client HTTP** dari endpoint dashboard di atas sekaligus editor lokal untuk `peer.toml`. URL default diturunkan dari `web_listen` di `peer.toml` (alamat unspecified `0.0.0.0`/`::` dipetakan ke loopback). TUI memetakan satu URL dasar menjadi `.../send` dan `.../receive`, dan bisa dioverride dengan `--url` (mis. lewat SSH tunnel/VPN).
+
+Layar `Pengaturan` (`3`) memuat `PeerConfig` draft dari file (atau `PeerConfig::default()` bila file belum ada). Semua field dapat diubah: identitas, listener, advertise, `peers`, web, state dir, seluruh knob runtime (`auto_approve`, `auto_attach`, grace/retry/timeout/max sessions/poll, `modprobe`, log level), serta `[auth]` (`required`, `token`, `token_file`, `min_token_len`). Field boolean di-toggle dengan `Space`/`Enter`; field teks/angka/list dibuka sebagai input overlay (token dimask). `s` memvalidasi struktur (`PeerConfig::validate_structure`, termasuk validasi endpoint/angka dan panjang token inline) lalu menulis file secara atomik dengan mode `0600` lewat `PeerConfig::save`; token file yang belum dibuat tetap boleh disimpan agar setup bisa diselesaikan sebelum file token ada. Bila file belum ada, layar Pengaturan menjadi layar awal. Perubahan file berlaku setelah daemon di-restart; TUI tidak menulis sysfs dan tetap bergantung pada API dashboard untuk aksi runtime.
 
 Desainnya sengaja tidak menyentuh sysfs atau USB/IP langsung:
 

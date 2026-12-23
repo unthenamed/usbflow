@@ -322,7 +322,7 @@ pub fn detach(port: u32, sys_root: &Path, allow_modprobe: bool) -> Result<()> {
 pub fn explain_io(err: &io::Error) -> Option<&'static str> {
     match err.kind() {
         io::ErrorKind::ConnectionRefused => Some(
-            "is `usbflow node` or `usbflow server` running, and is the port reachable (WireGuard/firewall)?",
+            "is `usbflow` running on the peer, and is the port reachable (WireGuard/firewall)?",
         ),
         io::ErrorKind::TimedOut => Some("handshake timed out (network or token problem?)"),
         _ => None,

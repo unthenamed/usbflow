@@ -282,7 +282,7 @@ function render() {
   renderLocalPorts(local.ports);
   renderLinks(local.clients);
   if (!remote.nodes.length) {
-    $('remote-nodes').innerHTML = '<div class="empty">Belum ada peer yang mendial peer ini. Jalankan usbflow peer di mesin lain dan arahkan endpoint tujuan ke peer ini.</div>';
+    $('remote-nodes').innerHTML = '<div class="empty">Belum ada peer yang mendial peer ini. Jalankan usbflow di mesin lain dan arahkan endpoint tujuan ke peer ini.</div>';
   } else {
     $('remote-nodes').innerHTML = remote.nodes.map(renderRemoteNode).join('');
   }

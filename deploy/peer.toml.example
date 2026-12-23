@@ -1,4 +1,7 @@
-# usbflow peer configuration (`usbflow peer`)
+# usbflow configuration (`/etc/usbflow/peer.toml`)
+#
+# File ini bisa dibuat dan diubah seluruhnya dari TUI: jalankan `usbflow tui`,
+# buka layar Pengaturan (3), ubah setelan, lalu tekan s untuk menyimpan.
 #
 # Every peer is symmetric: it can export local USB ports (Kirim) and attach
 # ports advertised by other peers (Terima) at the same time. One config, one

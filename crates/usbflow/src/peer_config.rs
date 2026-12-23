@@ -2,14 +2,16 @@
 //!
 //! A peer combines both directions in one daemon: it exposes local USB ports,
 //! accepts control links from other peers, and attaches ports offered by the
-//! peers listed in `peers`. Every setting that used to live separately in
-//! `node.toml` and `client.toml` is available here.
+//! peers listed in `peers`. Every runtime and auth setting for both
+//! directions lives here; the TUI edits this file directly.
 
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::client::Endpoint;
 use crate::client_config::ClientConfig;
@@ -19,14 +21,14 @@ use crate::system;
 
 pub const DEFAULT_PEER_CONFIG: &str = "/etc/usbflow/peer.toml";
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerConfig {
     /// Stable identity shown on other peers. Defaults to the hostname.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_id: Option<String>,
     /// Human readable name. Defaults to `peer_id`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 
     /// USB/IP listener used by peers for the data plane.
@@ -35,7 +37,7 @@ pub struct PeerConfig {
 
     /// Address peers should connect to for USB/IP. Empty means "use the source
     /// IP of the control connection".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise: Option<String>,
 
     /// Control listener that accepts incoming control links from other peers.
@@ -84,7 +86,7 @@ pub struct PeerConfig {
     #[serde(default = "default_true")]
     pub modprobe: bool,
 
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_level: Option<String>,
 
     /// Shared secret for control and USB/IP on every peer link.
@@ -112,22 +114,67 @@ impl Default for PeerConfig {
             session_poll_secs: default_poll(),
             modprobe: true,
             log_level: None,
-            auth: AuthConfig::default(),
+            auth: AuthConfig {
+                required: true,
+                token: None,
+                token_file: Some(PathBuf::from("/etc/usbflow/token")),
+                min_token_len: DEFAULT_MIN_TOKEN_LEN,
+            },
         }
     }
 }
 
 impl PeerConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("cannot read config {}", path.display()))?;
-        let cfg: Self =
-            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
+        let cfg = Self::load_unchecked(path)?;
         cfg.validate()?;
         Ok(cfg)
     }
 
+    /// Parse a config file without resolving the token or checking runtime
+    /// readiness. Used by the TUI editor so a half-configured file can be
+    /// opened, completed and saved.
+    pub fn load_unchecked(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("cannot read config {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))
+    }
+
+    /// Write this config atomically as TOML, creating parent directories.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate_structure()?;
+        let body = toml::to_string_pretty(self).context("cannot serialize peer config")?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("cannot create {}", parent.display()))?;
+            }
+        }
+        let tmp = path.with_extension("toml.tmp");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("cannot write {}", tmp.display()))?;
+        file.write_all(body.as_bytes())
+            .and_then(|_| file.sync_all())
+            .with_context(|| format!("cannot write {}", tmp.display()))?;
+        fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
+        self.validate_structure()?;
+        self.token()?;
+        Ok(())
+    }
+
+    /// Validate fields that can be checked without reading the token file.
+    /// The TUI uses this before saving so setup can be completed even before
+    /// `/etc/usbflow/token` is created.
+    pub fn validate_structure(&self) -> Result<()> {
         let usbip: std::net::SocketAddr = self
             .usbip_listen
             .parse()
@@ -173,7 +220,29 @@ impl PeerConfig {
                     .with_context(|| format!("invalid advertise address {advertise:?}"))?;
             }
         }
-        self.token()?;
+        if self.auth.token.is_some() && self.auth.token_file.is_some() {
+            bail!("set only one of `auth.token` and `auth.token_file`");
+        }
+        if self.auth.min_token_len < DEFAULT_MIN_TOKEN_LEN {
+            bail!("auth.min_token_len must be at least {DEFAULT_MIN_TOKEN_LEN}");
+        }
+        if let Some(token) = &self.auth.token {
+            let token = token.trim();
+            if token.is_empty() {
+                bail!("`auth.token` is empty");
+            }
+            let min = DEFAULT_MIN_TOKEN_LEN.max(self.auth.min_token_len);
+            if token.len() < min {
+                bail!(
+                    "auth token is too short ({} < {} bytes); use `openssl rand -hex 32`",
+                    token.len(),
+                    min
+                );
+            }
+        }
+        if self.auth.required && self.auth.token.is_none() && self.auth.token_file.is_none() {
+            bail!("`auth.required = true` but no token/token_file is configured");
+        }
         Ok(())
     }
 
@@ -343,6 +412,53 @@ token_file = "{}"
         assert_eq!(client.state_file, dir.path().join("remote.json"));
         assert_eq!(client.self_id.as_deref(), Some("mesin-a"));
         assert_eq!(client.token().unwrap(), cfg.token().unwrap());
+    }
+
+    #[test]
+    fn saves_and_reloads_config_without_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("peer.toml");
+        let token_file = dir.path().join("token-not-created-yet");
+        let cfg = PeerConfig {
+            peer_id: Some("mesin-b".into()),
+            name: Some("Mesin B".into()),
+            usbip_listen: "10.8.0.2:3240".into(),
+            control_listen: "10.8.0.2:3241".into(),
+            web_listen: "127.0.0.1:8080".into(),
+            peers: vec!["10.8.0.1:3241".into()],
+            state_dir: dir.path().join("state"),
+            auto_approve: false,
+            offline_grace_secs: 7,
+            auth: AuthConfig {
+                required: true,
+                token_file: Some(token_file.clone()),
+                ..AuthConfig::default()
+            },
+            ..PeerConfig::default()
+        };
+
+        // Saving must work before the token file exists.
+        cfg.validate_structure().unwrap();
+        assert!(cfg.validate().is_err());
+        cfg.save(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("peer_id = \"mesin-b\""));
+        assert!(text.contains("token_file"));
+        let mut loaded = PeerConfig::load_unchecked(&path).unwrap();
+        assert_eq!(loaded.peer_id(), "mesin-b");
+        assert_eq!(loaded.peers, ["10.8.0.1:3241"]);
+        assert!(!loaded.auto_approve);
+        assert_eq!(loaded.offline_grace_secs, 7);
+        assert_eq!(
+            loaded.auth.token_file.as_deref(),
+            Some(token_file.as_path())
+        );
+        loaded.auth.token_file = None;
+        loaded.auth.token = Some("0123456789abcdef0123456789abcdef".into());
+        loaded.save(&path).unwrap();
+        let loaded = PeerConfig::load(&path).unwrap();
+        assert_eq!(loaded.token().unwrap(), "0123456789abcdef0123456789abcdef");
     }
 
     #[test]
