@@ -56,6 +56,11 @@ pub struct ClientConfig {
     #[serde(default)]
     pub log_level: Option<String>,
 
+    /// Identity of this host when embedded in a symmetric peer. A control link
+    /// presenting the same id is this host dialing itself and is rejected.
+    #[serde(default)]
+    pub self_id: Option<String>,
+
     /// Shared secret used for both control and USB/IP.
     #[serde(default)]
     pub auth: AuthConfig,
@@ -74,6 +79,7 @@ impl Default for ClientConfig {
             state_file: default_state(),
             modprobe: true,
             log_level: None,
+            self_id: None,
             auth: AuthConfig::default(),
         }
     }

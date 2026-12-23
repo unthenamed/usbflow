@@ -17,6 +17,8 @@ use usbflow::doctor::{self, Level};
 use usbflow::export;
 use usbflow::node::NodeDaemon;
 use usbflow::node_config::{NodeConfig, DEFAULT_NODE_CONFIG};
+use usbflow::peer::PeerDaemon;
+use usbflow::peer_config::{PeerConfig, DEFAULT_PEER_CONFIG};
 use usbflow::print_table;
 use usbflow::server::Server;
 use usbflow::sysfs::Sysfs;
@@ -28,7 +30,7 @@ use usbip_proto::ExportableDevice;
 #[command(
     name = "usbflow",
     version,
-    about = "Realtime USB forwarding: run as a node, a client, or both",
+    about = "Realtime USB forwarding: symmetric peers that can both send and receive ports",
     long_about = None
 )]
 struct Cli {
@@ -42,6 +44,16 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Run as a symmetric peer: send local USB ports and use peers' ports.
+    Peer {
+        /// Peer configuration file.
+        #[arg(short, long, global = true, default_value = DEFAULT_PEER_CONFIG)]
+        config: PathBuf,
+
+        #[command(subcommand)]
+        command: Option<PeerCommand>,
+    },
+
     /// Run as a node: expose local USB physical ports to clients.
     Node {
         /// Node configuration file.
@@ -73,20 +85,26 @@ enum Command {
         client_config: PathBuf,
     },
 
-    /// Interactive terminal UI for node/client status and control.
+    /// Interactive terminal UI for peer/node/client status and control.
     Tui {
-        /// Node dashboard URL (default: derived from the node config).
+        /// Symmetric peer dashboard URL (one URL controls both directions).
+        #[arg(long)]
+        peer_url: Option<String>,
+        /// Peer configuration used to derive the dashboard URL.
+        #[arg(short = 'p', long = "peer-config")]
+        peer_config: Option<PathBuf>,
+        /// Node dashboard URL (legacy split node/client mode).
         #[arg(long)]
         node_url: Option<String>,
-        /// Client dashboard URL (default: derived from the client config).
+        /// Client dashboard URL (legacy split node/client mode).
         #[arg(long)]
         client_url: Option<String>,
         /// Node configuration used to derive the dashboard URL.
-        #[arg(short = 'n', long = "node-config", default_value = DEFAULT_NODE_CONFIG)]
-        node_config: PathBuf,
+        #[arg(short = 'n', long = "node-config")]
+        node_config: Option<PathBuf>,
         /// Client configuration used to derive the dashboard URL.
-        #[arg(short = 'c', long = "client-config", default_value = DEFAULT_CLIENT_CONFIG)]
-        client_config: PathBuf,
+        #[arg(short = 'c', long = "client-config")]
+        client_config: Option<PathBuf>,
         /// Dashboard refresh interval in milliseconds.
         #[arg(long, default_value_t = 500)]
         refresh_ms: u64,
@@ -158,6 +176,19 @@ enum Command {
         /// Optional server config to validate too.
         #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
         config: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PeerCommand {
+    /// Run the peer daemon (default).
+    Run,
+    /// Validate the config and the kernel environment.
+    Check,
+    /// List local USB ports and whether they are enabled for sending.
+    Ports {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -290,6 +321,19 @@ fn real_main() -> Result<ExitCode> {
     let cli = Cli::parse();
     let log_override = cli.log_level.as_deref();
     match cli.command {
+        Command::Peer { config, command } => {
+            let cfg = PeerConfig::load(&config)?;
+            usbflow::init_tracing(log_override.unwrap_or_else(|| cfg.log_level()));
+            match command.unwrap_or(PeerCommand::Run) {
+                PeerCommand::Run => {
+                    let daemon = PeerDaemon::new(cfg)?;
+                    daemon.run()?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                PeerCommand::Check => peer_check(&cfg, &config),
+                PeerCommand::Ports { json } => node_ports(&cfg.node_config(), json),
+            }
+        }
         Command::Node { config, command } => {
             let cfg = NodeConfig::load(&config)?;
             usbflow::init_tracing(log_override.unwrap_or_else(|| cfg.log_level()));
@@ -324,24 +368,55 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Tui {
+            peer_url,
+            peer_config,
             node_url,
             client_url,
             node_config,
             client_config,
             refresh_ms,
         } => {
-            let node_url = match node_url {
-                Some(url) => url,
-                None => usbflow::tui::web_url_from_config(&node_config, "http://127.0.0.1:8080")?,
-            };
-            let client_url = match client_url {
-                Some(url) => url,
-                None => usbflow::tui::web_url_from_config(&client_config, "http://127.0.0.1:8081")?,
+            let explicit_split = node_url.is_some()
+                || client_url.is_some()
+                || node_config.is_some()
+                || client_config.is_some();
+            let peer_mode = peer_url.is_some()
+                || peer_config.is_some()
+                || (!explicit_split && Path::new(DEFAULT_PEER_CONFIG).exists());
+            let (node_url, client_url, peer) = if peer_mode {
+                let base = match peer_url {
+                    Some(url) => url,
+                    None => {
+                        let path =
+                            peer_config.unwrap_or_else(|| PathBuf::from(DEFAULT_PEER_CONFIG));
+                        usbflow::tui::web_url_from_config(&path, "http://127.0.0.1:8080")?
+                    }
+                };
+                let (send, receive) = usbflow::tui::peer_role_urls(&base);
+                (send, receive, true)
+            } else {
+                let node_config = node_config.unwrap_or_else(|| PathBuf::from(DEFAULT_NODE_CONFIG));
+                let client_config =
+                    client_config.unwrap_or_else(|| PathBuf::from(DEFAULT_CLIENT_CONFIG));
+                let node_url = match node_url {
+                    Some(url) => url,
+                    None => {
+                        usbflow::tui::web_url_from_config(&node_config, "http://127.0.0.1:8080")?
+                    }
+                };
+                let client_url = match client_url {
+                    Some(url) => url,
+                    None => {
+                        usbflow::tui::web_url_from_config(&client_config, "http://127.0.0.1:8081")?
+                    }
+                };
+                (node_url, client_url, false)
             };
             usbflow::tui::run(usbflow::tui::TuiOptions {
                 node_url,
                 client_url,
                 refresh: Duration::from_millis(refresh_ms.max(100)),
+                peer,
             })?;
             Ok(ExitCode::SUCCESS)
         }
@@ -402,6 +477,29 @@ fn run_both(node_config: &Path, client_config: &Path, log_override: Option<&str>
         (_, Err(err)) => Err(err),
         _ => Ok(()),
     }
+}
+
+fn peer_check(cfg: &PeerConfig, path: &Path) -> Result<ExitCode> {
+    cfg.validate()?;
+    if !system::sysfs_available() {
+        bail!("/sys/bus/usb is missing");
+    }
+    if !system::is_root() {
+        bail!("peer daemon must run as root");
+    }
+    if !system::ensure_module("usbip-host", cfg.modprobe)? {
+        bail!("usbip-host is not available");
+    }
+    if !system::ensure_module("vhci-hcd", cfg.modprobe)? {
+        bail!("vhci-hcd is not available");
+    }
+    println!("config ok: {}", path.display());
+    println!("peer_id: {}", cfg.peer_id());
+    println!("usbip: {}", cfg.usbip_listen);
+    println!("control: {}", cfg.control_listen);
+    println!("web: {}", cfg.web_listen);
+    println!("peers: {:?}", cfg.peers);
+    Ok(ExitCode::SUCCESS)
 }
 
 fn node_check(cfg: &NodeConfig, path: &Path) -> Result<ExitCode> {

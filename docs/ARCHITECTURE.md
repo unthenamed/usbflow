@@ -273,9 +273,21 @@ Ditulis atomik (`tmp` + `rename`, mode `0600`). Karena berada di `/run`, state h
 5. **Fallback userspace** untuk server tanpa modul `usbip-host`.
 6. **Peningkatan UX**: system tray, notifikasi desktop, profile per device.
 
-## 10. Mode v2: node/client dan identitas port fisik
+## 10. Mode v2: peer simetris dan identitas port fisik
 
-Mode klasik (bagian 1–9) memilih **device** lewat busid saat import. Mode v2 memindahkan keputusan ke **port fisik** supaya device yang dicabut/colok atau berganti mode tetap tertangkap. Semua peran ada dalam satu binary `usbflow`: `usbflow node`, `usbflow client`, `usbflow both`, dan `usbflow server`.
+Mode klasik (bagian 1–9) memilih **device** lewat busid saat import. Mode v2 memindahkan keputusan ke **port fisik** supaya device yang dicabut/colok atau berganti mode tetap tertangkap. Bentuk utama v2 adalah **peer simetris** (`usbflow peer`): setiap instance menjalankan sisi kirim (port manager + USB/IP server + link kontrol keluar) dan sisi terima (listener kontrol + approval + attach vhci) dalam satu proses, satu config `peer.toml`, satu state directory, dan satu dashboard/TUI. Subcommand lama `usbflow node`, `usbflow client`, `usbflow both`, dan `usbflow server` tetap ada untuk kompatibilitas; catatan di bagian ini tentang "node" dan "client" berlaku sebagai dua sisi internal peer.
+
+### 10.0 Peer simetris
+
+`PeerDaemon` membungkus `NodeDaemon` dan `ClientDaemon` dengan HTTP listener dimatikan (`new_embedded`), lalu menyajikan satu dashboard di `web_listen`:
+
+- `GET /api/state` mengembalikan `{peer, local, remote}`; `local` adalah snapshot sisi kirim, `remote` snapshot sisi terima.
+- `/send/api/...` diteruskan ke handler sisi kirim; `/receive/api/...` ke sisi terima. Prefiks hanya cocok pada batas path (`/send/api/state`, bukan `/sender/...`).
+- Path state dipisah: `local.json` untuk port terpilih + daftar peer tujuan (tanpa perlu mengubah `peer.toml` dari dashboard), `remote.json` untuk approval, toggle port, dan attachment vhci.
+- `peer_id` yang sama dengan identitas koneksi kontrol masuk ditolak, sehingga peer tidak pernah attach port-nya sendiri bila endpoint diri salah didaftarkan di `peers`.
+- Dua arah berbagi token yang sama. Untuk pertukaran dua arah, kedua peer saling mencantumkan endpoint kontrol satu sama lain; peer yang hanya menerima tidak perlu mengisi `peers`, dan peer yang hanya mengirim cukup tidak didaftarkan di peer lain.
+- Multidevice tetap per port: banyak port lokal dapat di-arm bersamaan, dan setiap port remote dari banyak peer mendapat slot vhci sendiri. Worker attach paralel per port, sementara langkah lokal pemilihan vhci + tulis `attach` diserialkan dengan mutex.
+- Bila salah satu thread (kirim atau terima) berhenti atau menerima signal, `PeerDaemon` menghentikan keduanya agar driver lokal di-restore dan attachment vhci miliknya di-detach.
 
 ### 10.1 Port sebagai unit ekspor
 
@@ -355,9 +367,11 @@ Kedua daemon menjalankan HTTP/1.1 minimal (tanpa framework, tanpa TLS) di `web_l
 
 Default bind `127.0.0.1`. Bila dashboard diekspos ke VPN, lindungi dengan firewall; tidak ada autentikasi HTTP karena kontrol penuh tetap memerlukan akses ke mesin.
 
+Peer simetris menyajikan kedua tabel di atas dalam satu listener: dashboard utama di `/`, state gabungan di `/api/state`, dan rute peran di bawah `/send` (sisi kirim) serta `/receive` (sisi terima).
+
 ### 10.5 TUI
 
-`usbflow tui` adalah program terminal (ratatui + crossterm) yang menjadi **client HTTP** dari endpoint dashboard di atas, bukan daemon ketiga. URL default diturunkan dari `web_listen` di `node.toml`/`client.toml` (alamat unspecified `0.0.0.0`/`::` dipetakan ke loopback), dan bisa dioverride dengan `--node-url`/`--client-url` (mis. lewat SSH tunnel).
+`usbflow tui` adalah program terminal (ratatui + crossterm) yang menjadi **client HTTP** dari endpoint dashboard di atas, bukan daemon ketiga. URL default diturunkan dari `web_listen` di `peer.toml` (atau `node.toml`/`client.toml` untuk mode lama; alamat unspecified `0.0.0.0`/`::` dipetakan ke loopback). Untuk peer, TUI memetakan satu URL dasar menjadi `.../send` dan `.../receive`; bisa dioverride dengan `--peer-url` (atau `--node-url`/`--client-url` untuk mode lama, mis. lewat SSH tunnel).
 
 Desainnya sengaja tidak menyentuh sysfs atau USB/IP langsung:
 

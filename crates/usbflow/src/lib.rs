@@ -17,6 +17,8 @@ pub mod export;
 pub mod node;
 pub mod node_config;
 pub mod patterns;
+pub mod peer;
+pub mod peer_config;
 pub mod ports;
 pub mod server;
 pub mod state;

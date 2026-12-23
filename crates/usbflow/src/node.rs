@@ -87,10 +87,21 @@ pub struct NodeDaemon {
     version: AtomicU64,
     links: Mutex<BTreeMap<String, LinkHandle>>,
     link_status: Mutex<BTreeMap<String, LinkState>>,
+    serve_web: bool,
 }
 
 impl NodeDaemon {
     pub fn new(cfg: NodeConfig) -> Result<Arc<Self>> {
+        Self::new_inner(cfg, true)
+    }
+
+    /// Build the export side without its own HTTP listener; used by the
+    /// symmetric peer daemon, which serves one combined dashboard/API.
+    pub(crate) fn new_embedded(cfg: NodeConfig) -> Result<Arc<Self>> {
+        Self::new_inner(cfg, false)
+    }
+
+    fn new_inner(cfg: NodeConfig, serve_web: bool) -> Result<Arc<Self>> {
         cfg.validate()?;
         if !system::sysfs_available() {
             anyhow::bail!("/sys/bus/usb is missing: the node daemon needs Linux sysfs");
@@ -130,6 +141,7 @@ impl NodeDaemon {
             version: AtomicU64::new(1),
             links: Mutex::new(BTreeMap::new()),
             link_status: Mutex::new(BTreeMap::new()),
+            serve_web,
             cfg,
         }))
     }
@@ -163,16 +175,18 @@ impl NodeDaemon {
                     }
                 })?;
 
-        let web_handler: web::Handler = {
-            let this = Arc::clone(&self);
-            Arc::new(move |req| this.handle_http(req))
-        };
-        let web_addr = web::serve(
-            &self.cfg.web_listen,
-            web_handler,
-            Arc::clone(&self.shutdown),
-        )?;
-        tracing::info!(url = %format!("http://{web_addr}/"), "node dashboard");
+        if self.serve_web {
+            let web_handler: web::Handler = {
+                let this = Arc::clone(&self);
+                Arc::new(move |req| this.handle_http(req))
+            };
+            let web_addr = web::serve(
+                &self.cfg.web_listen,
+                web_handler,
+                Arc::clone(&self.shutdown),
+            )?;
+            tracing::info!(url = %format!("http://{web_addr}/"), "node dashboard");
+        }
 
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         if let Err(err) = uevent::spawn(event_tx) {
@@ -433,6 +447,10 @@ impl NodeDaemon {
         }
     }
 
+    pub(crate) fn view_value(&self) -> serde_json::Value {
+        serde_json::to_value(self.view()).unwrap_or_else(|_| serde_json::json!({}))
+    }
+
     fn view(&self) -> NodeView {
         let ports = self.ports.ui_snapshot();
         let statuses = self.link_status.lock().unwrap_or_else(|e| e.into_inner());
@@ -463,7 +481,7 @@ impl NodeDaemon {
         }
     }
 
-    fn handle_http(self: &Arc<Self>, req: &Request) -> Response {
+    pub(crate) fn handle_http(self: &Arc<Self>, req: &Request) -> Response {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/") => Response::html(include_str!("../web/node.html")),
             ("GET", "/api/state") => Response::json(&self.view()),

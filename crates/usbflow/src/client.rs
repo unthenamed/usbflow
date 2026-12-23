@@ -28,6 +28,9 @@ impl Endpoint {
         if input.is_empty() {
             bail!("empty host");
         }
+        if input.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bail!("invalid endpoint {input:?}");
+        }
         // [::1]:3240
         if let Some(rest) = input.strip_prefix('[') {
             let (host, tail) = rest

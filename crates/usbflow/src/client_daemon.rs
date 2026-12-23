@@ -147,10 +147,21 @@ pub struct ClientDaemon {
     shutdown: Arc<AtomicBool>,
     version: AtomicU64,
     sys_root: PathBuf,
+    serve_web: bool,
 }
 
 impl ClientDaemon {
     pub fn new(cfg: ClientConfig) -> Result<Arc<Self>> {
+        Self::new_inner(cfg, true)
+    }
+
+    /// Build the receive side without its own HTTP listener; used by the
+    /// symmetric peer daemon, which serves one combined dashboard/API.
+    pub(crate) fn new_embedded(cfg: ClientConfig) -> Result<Arc<Self>> {
+        Self::new_inner(cfg, false)
+    }
+
+    fn new_inner(cfg: ClientConfig, serve_web: bool) -> Result<Arc<Self>> {
         cfg.validate()?;
         if !system::sysfs_available() {
             anyhow::bail!("/sys/bus/usb is missing: the client daemon needs Linux sysfs");
@@ -171,6 +182,7 @@ impl ClientDaemon {
             shutdown: Arc::new(AtomicBool::new(false)),
             version: AtomicU64::new(1),
             sys_root: PathBuf::from("/sys"),
+            serve_web,
             cfg,
         }))
     }
@@ -201,16 +213,18 @@ impl ClientDaemon {
             "usbflow client control listener ready"
         );
 
-        let web_handler: web::Handler = {
-            let this = Arc::clone(&self);
-            Arc::new(move |req| this.handle_http(req))
-        };
-        let web_addr = web::serve(
-            &self.cfg.web_listen,
-            web_handler,
-            Arc::clone(&self.shutdown),
-        )?;
-        tracing::info!(url = %format!("http://{web_addr}/"), "client dashboard");
+        if self.serve_web {
+            let web_handler: web::Handler = {
+                let this = Arc::clone(&self);
+                Arc::new(move |req| this.handle_http(req))
+            };
+            let web_addr = web::serve(
+                &self.cfg.web_listen,
+                web_handler,
+                Arc::clone(&self.shutdown),
+            )?;
+            tracing::info!(url = %format!("http://{web_addr}/"), "client dashboard");
+        }
 
         let attach = {
             let this = Arc::clone(&self);
@@ -452,6 +466,15 @@ impl ClientDaemon {
                     advertise,
                     ports,
                 })) => {
+                    if self.cfg.self_id.as_deref() == Some(id.as_str()) {
+                        tracing::warn!(%peer, %id, "rejecting self control link");
+                        link.send(&ClientMsg::Welcome {
+                            approved: false,
+                            message: Some("rejecting self control link".into()),
+                        })?;
+                        thread::sleep(Duration::from_millis(50));
+                        return Ok(());
+                    }
                     let gen = self.register(
                         id.clone(),
                         name,
@@ -1172,6 +1195,10 @@ impl ClientDaemon {
 
     // ------------------------------------------------------------------ web
 
+    pub(crate) fn view_value(&self) -> serde_json::Value {
+        serde_json::to_value(self.view()).unwrap_or_else(|_| serde_json::json!({}))
+    }
+
     fn view(&self) -> ClientView {
         let state = self.state();
         let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1226,7 +1253,7 @@ impl ClientDaemon {
         }
     }
 
-    fn handle_http(&self, req: &Request) -> Response {
+    pub(crate) fn handle_http(&self, req: &Request) -> Response {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/") => Response::html(include_str!("../web/client.html")),
             ("GET", "/api/state") => Response::json(&self.view()),

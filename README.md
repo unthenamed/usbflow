@@ -5,140 +5,121 @@
 usbflow adalah manajer USB-over-IP dengan **control plane ditulis penuh di Rust** dan **data plane di kernel Linux** (`usbip-host` + `vhci-hcd`). Hasilnya bukan sekadar "sharing file" atau remote desktop: device yang di-forward benar-benar muncul sebagai USB device native di mesin tujuan, lengkap dengan driver aslinya (`usbhid`, `ftdi_sio`, `uvcvideo`, dsb). Aplikasi apa pun bisa memakainya tanpa tahu bahwa device itu ada di mesin lain.
 
 ```
-Laptop rumah (server)                       VPS (client)
+Peer A (laptop rumah)                       Peer B (VPS)
 ┌──────────────────────────┐               ┌──────────────────────────┐
 │  USB device 1-2          │               │  /dev/bus/usb/003/002    │
 │      │                   │               │      ▲                   │
 │  usbip-host (kernel)     │  USB/IP/TCP   │  vhci-hcd (kernel)       │
 │      ▲                   │◄─────────────►│      ▲                   │
-│  usbflow node (Rust)     │  WireGuard    │  usbflow client (Rust)   │
+│  usbflow peer (Rust)     │  WireGuard    │  usbflow peer (Rust)     │
 └──────────────────────────┘               └──────────────────────────┘
+        └──────── kontrol + port lokal A ◄──► kontrol + port lokal B ───┘
 ```
 
-Arah sebaliknya juga sama: jalankan `usbflow server` di VPS, lalu `usbflow attach` dari laptop.
+Tidak ada perbedaan "node" dan "client": **setiap instance adalah peer simetris** yang bisa mengirim port USB lokal, menerima port dari peer lain, atau melakukan keduanya sekaligus.
 
 ---
 
-## Dua mode pemakaian
+## Satu peran: peer simetris
 
-usbflow punya dua lapisan yang bisa dipakai terpisah atau bersamaan:
+Satu binary `usbflow` dengan satu subcommand utama, `usbflow peer`. Setiap peer menjalankan dua arah dalam satu proses:
 
-| Mode | Perintah | Model |
-|---|---|---|
-| **CLI klasik (v1)** | `usbflow server` + `usbflow list/attach` | Satu server mengekspor device; client memilih dan meng-attach manual. |
-| **Node/client (v2)** | `usbflow node` + `usbflow client` | Node mengekspor **port fisik** dan mendaftar ke client; client menyetujui node lalu meng-attach port secara otomatis. |
-| **Gabungan** | `usbflow both` | Node dan client berjalan sekaligus dalam satu proses. |
+| Arah | Fungsi |
+|---|---|
+| **Kirim** | Meng-enumerasi port USB fisik lokal, meng-*arm* port yang dipilih di `usbip-host`, lalu menerbitkannya ke peer tujuan lewat koneksi kontrol keluar (NAT-friendly). |
+| **Terima** | Membuka listener kontrol untuk peer lain, melakukan approval, lalu meng-attach port remote yang aktif ke `vhci-hcd` dan memberi tiap port vhci port sendiri. |
 
-Semua peran ada dalam **satu binary** `usbflow`; pilih lewat subcommand. Mode v2 adalah yang ditujukan untuk "colok apa saja, langsung muncul di VPS". Mode v1 tetap tersedia untuk kontrol manual.
-
-### Node = port fisik, bukan device
-
-Node memilih **busid port** (mis. `1-2`), bukan device tertentu:
-
-- Port tetap di-*arm* di `usbip-host/match_busid` walaupun kosong.
-- Saat device muncul, kernel langsung mengklaimnya tanpa menunggu udev/userspace.
-- Saat device dicabut, berganti mode, atau di-replug, port tetap menjadi milik usbflow dan device baru langsung diekspor ulang.
-- Driver asli hanya dipulihkan ketika port dinonaktifkan dari dashboard atau node dimatikan.
-
-Ini yang membuat device dengan mode singkat (DFU/bootloader, serial↔storage) tetap tertangkap. Batas fisiknya tetap ada: mode yang hidup lebih pendek dari waktu enumerasi USB tidak bisa dijamin.
-
-### Client = banyak node, attach otomatis
-
-Client:
-
-- Menerima koneksi kontrol dari banyak node (node mendial keluar, jadi NAT-friendly).
-- Menyimpan daftar node yang disetujui dan port yang diaktifkan di `/var/lib/usbflow/client.json`.
-- Meng-attach port yang aktif ke `vhci-hcd`, dan **melepas + attach ulang** ketika node melaporkan device baru (devnum/deskriptor berubah).
-- Mendeteksi vhci yang mati (mis. node restart) dan attach ulang otomatis.
-- Memberi jeda `offline_grace_secs` sebelum melepas device saat koneksi kontrol putus sebentar.
+- Semua peer memakai skema config dan dashboard yang sama (`peer.toml`).
+- Peer A bisa mengirim ke B dan B bisa mengirim ke A; untuk dua arah saling kirim, daftarkan endpoint kontrol satu sama lain di `peers`.
+- Peer yang hanya ingin menerima cukup tidak mengisi `peers`; peer yang hanya ingin mengirim cukup tidak memberi tahu peer lain endpoint-nya. Keduanya tetap instance yang sama.
+- **Multidevice**: satu peer bisa mengirim banyak port fisik sekaligus dan menerima banyak port dari banyak peer. Setiap port remote mendapat slot `vhci-hcd` sendiri, handshake jaringan berjalan paralel per port, dan langkah attach lokal diserialkan agar aman.
+- Port tetap di-*arm* di `usbip-host/match_busid` walaupun kosong. Saat device muncul, dicabut, berganti mode, atau di-replug, port tetap milik usbflow dan device baru langsung diekspor ulang. Driver asli baru dipulihkan saat port dinonaktifkan atau peer dimatikan.
+- Peer menolak koneksi kontrol yang membawa `peer_id`-nya sendiri, jadi salah konfigurasi endpoint diri tidak membuat device ter-attach balik ke mesin asal.
 
 ### Cepat mulai
 
-Di mesin yang punya USB (node):
+Di kedua mesin (mis. laptop `10.8.0.1` dan VPS `10.8.0.2` di WireGuard):
 
 ```bash
 sudo install -d -m0750 /etc/usbflow
-sudo cp deploy/node.toml.example /etc/usbflow/node.toml
-sudo editor /etc/usbflow/node.toml        # isi node_id, usbip_listen, clients
+sudo cp deploy/peer.toml.example /etc/usbflow/peer.toml
+sudo editor /etc/usbflow/peer.toml        # peer_id, usbip_listen, control_listen, peers
 openssl rand -hex 32 | sudo tee /etc/usbflow/token >/dev/null
-sudo chmod 600 /etc/usbflow/token
-sudo usbflow node run -c /etc/usbflow/node.toml
+sudo chmod 600 /etc/usbflow/token          # salin token yang sama ke mesin lain
+sudo usbflow peer run --config /etc/usbflow/peer.toml
 ```
 
-Buka dashboard node lewat SSH tunnel:
+Atau lewat systemd:
 
 ```bash
-ssh -L 8080:127.0.0.1:8080 rumah
+sudo systemctl enable --now usbflow-peer
+```
+
+Buka satu dashboard per mesin lewat SSH tunnel:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 10.8.0.1
 # lalu buka http://127.0.0.1:8080
 ```
 
-Centang port yang ingin dijadikan node dan tambahkan endpoint client (`10.8.0.2:3241`).
+Di dashboard yang sama:
 
-Di VPS/client:
+- **Kirim** — centang port fisik lokal yang ingin diekspor, dan tambahkan endpoint kontrol peer tujuan (mis. `10.8.0.2:3241`).
+- **Terima** — peer yang mendial masuk akan muncul; setujui (atau biarkan `auto_approve = true`), lalu aktifkan port yang ingin di-attach. Port aktif di peer pengirim langsung muncul otomatis.
 
-```bash
-sudo cp deploy/client.toml.example /etc/usbflow/client.toml
-sudo editor /etc/usbflow/client.toml      # listen di IP WireGuard
-sudo cp /path/ke/token /etc/usbflow/token # token yang sama
-sudo chmod 600 /etc/usbflow/token
-sudo usbflow client run -c /etc/usbflow/client.toml
-```
+Untuk pertukaran dua arah, isi `peers = ["10.8.0.2:3241"]` di laptop dan `peers = ["10.8.0.1:3241"]` di VPS, dengan `usbip_listen`/`control_listen` di IP WireGuard masing-masing dan token yang sama.
 
-Buka `http://127.0.0.1:8081` (SSH tunnel) untuk menyetujui node dan memilih port. Dengan `auto_approve = true` node bertoken valid langsung disetujui.
+Perintah bantu:
 
 ```bash
-sudo usbflow node ports            # daftar port + status
-sudo usbflow client status         # port vhci lokal
-sudo usbflow client status --json
+sudo usbflow peer check --config /etc/usbflow/peer.toml
+sudo usbflow peer ports --config /etc/usbflow/peer.toml
+sudo usbflow peer ports --config /etc/usbflow/peer.toml --json
 ```
-
-Kalau satu mesin berfungsi sebagai node sekaligus client, jalankan keduanya dalam satu proses:
-
-```bash
-sudo usbflow both -n /etc/usbflow/node.toml -c /etc/usbflow/client.toml
-```
-
-Pastikan port web/kontrol tidak bentrok (default node web `8080` dan USB/IP `3240`, client kontrol `3241` dan web `8081`) dan `clients` di `node.toml` menunjuk endpoint kontrol client (mis. `127.0.0.1:3241` untuk loopback).
 
 ### TUI (terminal)
 
-Selain dashboard web, ada TUI interaktif untuk memantau dan mengontrol node/client tanpa browser:
+Ada TUI interaktif untuk memantau dan mengontrol peer tanpa browser:
 
 ```bash
-sudo usbflow tui                     # URL diambil dari web_listen di node.toml/client.toml
-usbflow tui --node-url http://127.0.0.1:8080 --client-url http://127.0.0.1:8081
-usbflow tui -n /path/node.toml -c /path/client.toml --refresh-ms 300
+sudo usbflow tui                     # URL diambil dari web_listen di peer.toml
+usbflow tui --peer-url http://127.0.0.1:8080
+usbflow tui -p /path/peer.toml --refresh-ms 300
 ```
 
-`usbflow tui` adalah **client HTTP** ke API dashboard yang sama (`GET /api/state`, `POST /api/ports`, `/api/clients`, `/api/nodes`, `/api/settings`). Jalankan daemon `usbflow node` / `usbflow client` / `usbflow both` seperti biasa; TUI tidak memerlukan root dan tidak menjalankan daemon sendiri. Kalau dashboard di-bind ke host lain, arahkan URL ke SSH tunnel atau IP VPN.
+`usbflow tui` adalah **client HTTP** ke dashboard peer (`/send/api/...` dan `/receive/api/...`). TUI tidak memerlukan root dan tidak menjalankan daemon sendiri. Kalau dashboard di-bind ke host lain, arahkan URL ke SSH tunnel atau IP VPN.
 
 | Layar / panel | Tombol | Aksi |
 |---|---|---|
-| Global | `1` / `2` | pindah layar Node / Client |
+| Global | `1` / `2` | pindah layar Kirim / Terima |
 | Global | `Tab` / `Shift-Tab` | pindah fokus panel |
 | Global | `↑` `↓` atau `j` `k` | pindah pilihan |
 | Global | `r` | segarkan sekarang (polling latar juga berjalan) |
-| Global | `t` | toggle `auto_approve` client |
+| Global | `t` | toggle `auto_approve` peer |
 | Global | `?` | bantuan; `q` / `Ctrl-C` keluar |
-| Node · Port USB | `Space` / `Enter` | aktif/nonaktifkan ekspor port fisik |
-| Node · Client | `a` / `d` | tambah endpoint client / hapus endpoint terpilih |
-| Client · Node | `a` / `x` | setujui / tolak node |
-| Client · Node | `Space` / `e` | aktif/nonaktifkan node |
-| Client · Node | `d` | detach semua device milik node |
-| Client · Port | `Space` / `Enter` | aktif/nonaktifkan auto-attach port |
+| Kirim · Port USB | `Space` / `Enter` | aktif/nonaktifkan ekspor port fisik |
+| Kirim · Peer tujuan | `a` / `d` | tambah endpoint peer tujuan / hapus endpoint terpilih |
+| Terima · Peer | `a` / `x` | setujui / tolak peer |
+| Terima · Peer | `Space` / `e` | aktif/nonaktifkan peer |
+| Terima · Peer | `d` | detach semua device milik peer |
+| Terima · Port | `Space` / `Enter` | aktif/nonaktifkan auto-attach port |
 
-Header menampilkan status koneksi ke daemon (`online`/`offline`). Kalau salah satu URL tidak dapat dihubungi, layar peran itu menampilkan error dan terus mencoba ulang; peran lain tetap bisa dipakai. Semua aksi dikirim ke daemon lewat API HTTP, jadi hasil akhirnya tetap diproses oleh daemon (termasuk pre-arm `match_busid` dan attach/detach vhci).
+Header menampilkan status koneksi ke kedua sisi daemon (`online`/`offline`). Kalau salah satu endpoint tidak dapat dihubungi, layar itu menampilkan error dan terus mencoba ulang; sisi lain tetap bisa dipakai. Semua aksi dikirim ke daemon lewat API HTTP, jadi hasil akhirnya tetap diproses oleh daemon (termasuk pre-arm `match_busid` dan attach/detach vhci).
 
 ### Perilaku yang perlu diketahui
 
-- Node **tidak** melepas device saat client putus. Port tetap diekspor agar mode berikutnya bisa langsung diambil. Ini disengaja.
-- Menonaktifkan port di dashboard node adalah jalur normal yang melepas `usbip-host` dan mengembalikan driver asli. Saat node dimatikan, port yang sedang berisi device juga di-restore.
-- Port kosong yang dinonaktifkan masih tercatat di `match_busid` (batasan kernel: `del` tidak menghapus entri `ADDED`, dan `rebind` tidak aman tanpa device). Begitu device muncul di port itu, node langsung melepasnya dan mengembalikan driver lokal; client tidak pernah melihatnya. Selama node **mati**, device yang muncul di port kosong yang masih ter-arm bisa tertahan di `usbip-host` sampai node dijalankan lagi (lalu langsung dilepas bila port tidak aktif). Karena itu, nonaktifkan port atau pastikan node hidup saat mencolok device baru.
+- Peer **tidak** melepas device saat peer lain putus. Port tetap diekspor agar mode berikutnya bisa langsung diambil. Ini disengaja.
+- Menonaktifkan port di sisi Kirim adalah jalur normal yang melepas `usbip-host` dan mengembalikan driver asli. Saat peer dimatikan, port yang sedang berisi device juga di-restore.
+- Port kosong yang dinonaktifkan masih tercatat di `match_busid` (batasan kernel: `del` tidak menghapus entri `ADDED`, dan `rebind` tidak aman tanpa device). Begitu device muncul di port itu, peer langsung melepasnya dan mengembalikan driver lokal; peer remote tidak pernah melihatnya. Selama peer **mati**, device yang muncul di port kosong yang masih ter-arm bisa tertahan di `usbip-host` sampai peer dijalankan lagi (lalu langsung dilepas bila port tidak aktif). Karena itu, nonaktifkan port atau pastikan peer hidup saat mencolok device baru.
 - Tabel `match_busid` kernel hanya punya **16 slot** (`MAX_BUSID`). Jangan memilih lebih dari 16 busid berbeda; port nonaktif yang kosong tetap memakai slot sampai device pernah dilepas lewat `rebind`.
-- Node menganggap dirinya pemilik `usbip-host` di mesin itu; jangan jalankan `usbip bind` manual untuk port yang sama saat node aktif.
-- Satu port fisik = satu client pada satu waktu (batasan USB).
-- Client boleh memakai banyak node sekaligus; setiap port mendapat vhci port sendiri. Attach berjalan paralel per port, jadi satu node yang lambat tidak menunda port lain. Client juga mencatat attachment vhci di `client.json` dan membersihkan sisa attachment miliknya saat start ulang.
+- Peer menganggap dirinya pemilik `usbip-host` di mesin itu; jangan jalankan `usbip bind` manual untuk port yang sama saat peer aktif.
+- Satu port fisik bisa dipakai satu peer penerima pada satu waktu (batasan USB).
+- Satu peer boleh menerima dari banyak peer sekaligus; setiap port mendapat vhci port sendiri. Attach berjalan paralel per port, jadi satu peer yang lambat tidak menunda port lain. Attachment vhci dicatat di `remote.json` dan sisa attachment miliknya dibersihkan saat start ulang.
 - Kontrol dan USB/IP memakai token yang sama; tetap jalankan di WireGuard/Tailscale karena data USB tidak dienkripsi userspace.
+
+### Mode lama (kompatibilitas)
+
+Subcommand `usbflow node`, `usbflow client`, `usbflow both`, `usbflow server`, dan CLI klasik `list/attach/detach/status/...` tetap tersedia untuk konfigurasi lama. Konfigurasi `node.toml` + `client.toml` bisa dipakai apa adanya; untuk instance baru gunakan `usbflow peer` karena satu config dan satu dashboard sudah mencakup kedua arah.
 
 ---
 
@@ -164,15 +145,15 @@ Rust menangani semuanya yang bisa dan layak ditangani di userspace: protokol USB
 ### Sudah ada
 
 - **USB/IP v1.1.1** — `OP_REQ_DEVLIST`, `OP_REP_DEVLIST`, `OP_REQ_IMPORT`, `OP_REP_IMPORT`, big-endian, struct wire-compatible dengan `usbip` Linux.
-- **Server daemon** (`usbflow server`) dengan listener TCP, thread per koneksi, graceful shutdown.
-- **Client CLI** (`usbflow`): `list`, `attach`, `detach`, `status`, `local`, `bind`, `unbind`, `doctor`.
-- **Node daemon** (`usbflow node`): ekspor per port fisik, pre-arm `match_busid`, auto-klaim saat device muncul, dashboard web, multi-client.
-- **Client daemon** (`usbflow client`): kontrol listener, persetujuan node, multi-node, auto attach/reattach ke vhci, dashboard web.
-- **Mode gabungan** (`usbflow both`): menjalankan node dan client dalam satu proses; berhenti bersih jika salah satunya exit atau menerima signal.
-- **TUI** (`usbflow tui`): kontrol dan status node/client dari terminal, terhubung ke API dashboard dengan polling latar dan aksi asinkron.
-- **Protokol kontrol node↔client**: newline-delimited JSON di atas TCP, token yang sama dengan USB/IP, push state sehingga reattach tidak menunggu polling.
+- **Peer simetris** (`usbflow peer`): setiap instance bisa mengirim port lokal dan menerima port remote sekaligus, dengan satu config, satu dashboard, dan state terpisah untuk sisi kirim/terima.
+- **Multidevice**: banyak port fisik per peer dan banyak peer penerima; setiap port remote memakai vhci port sendiri dengan worker attach paralel dan serialisasi hanya pada langkah attach lokal.
+- **Ekspor per port fisik**: pre-arm `match_busid`, auto-klaim saat device muncul, tetap siap saat replug/mode switch, driver asli dipulihkan saat port dinonaktifkan.
+- **Dashboard gabungan**: halaman Kirim dan Terima dalam satu endpoint HTTP, API `/send/api/...` dan `/receive/api/...`.
+- **TUI** (`usbflow tui`): kontrol dan status peer dari terminal, terhubung ke API dashboard dengan polling latar dan aksi asinkron.
+- **Protokol kontrol peer↔peer**: newline-delimited JSON di atas TCP, token yang sama dengan USB/IP, push state sehingga reattach tidak menunggu polling.
 - **Uevent netlink + polling fallback** untuk mendeteksi device baru secepat kernel memberi tahu.
-- **Deteksi vhci mati** dan attach ulang otomatis setelah node restart atau sesi USB/IP putus.
+- **Deteksi vhci mati** dan attach ulang otomatis setelah peer restart atau sesi USB/IP putus.
+- **Kompatibilitas mode lama**: `usbflow node`, `usbflow client`, `usbflow both`, `usbflow server`, dan CLI klasik `list/attach/detach/status/...` tetap tersedia.
 - **ACL** wildcard untuk busid dan `vid:pid` (contoh `1-*`, `046d:*`, `*`), plus deny list.
 - **Token auth opsional** sebelum handshake USB/IP, perbandingan constant-time. Client mendukung `--token`, `--token-file`, dan env `USBFLOW_TOKEN`.
 - **Auto-bind on import** dan **auto-unbind on disconnect** (dapat dimatikan).
@@ -184,8 +165,8 @@ Rust menangani semuanya yang bisa dan layak ditangani di userspace: protokol USB
 - **Validasi busid** anti path-traversal; hub dan root hub tidak pernah diexport.
 - **JSON output** untuk `list`, `local`, `status`.
 - **`doctor` / `check`** dengan hint actionable (modul, root, token permission, port).
-- **systemd unit** dan contoh konfigurasi.
-- **49 test** (unit + integrasi TCP) — protokol, ACL, auth, parsing sysfs/vhci, kontrol node/client, client/server handshake.
+- **systemd unit** (`usbflow-peer.service` dan unit lama) serta contoh konfigurasi.
+- **Test unit + integrasi TCP** — protokol, ACL, auth, parsing sysfs/vhci, kontrol peer/node-client, client/server handshake, TUI HTTP, dan config peer.
 
 ### Roadmap (belum ada)
 
@@ -241,10 +222,9 @@ cargo test --workspace
 Binary:
 
 - `target/release/usbflow` — satu binary untuk semua peran:
-  - `usbflow node` — node daemon (port exporter)
-  - `usbflow client` — client daemon (port consumer)
-  - `usbflow both` — node + client dalam satu proses
-  - `usbflow tui` — TUI kontrol/status node & client
+  - `usbflow peer` — peer simetris: kirim + terima port dalam satu proses (utama)
+  - `usbflow tui` — TUI kontrol/status peer
+  - `usbflow node` / `usbflow client` / `usbflow both` — mode lama (kompatibilitas)
   - `usbflow server` — server USB/IP klasik (dulu `usbflowd`)
   - `usbflow list/attach/detach/status/local/bind/unbind/doctor` — CLI klasik
 
@@ -471,7 +451,8 @@ Log daemon:
 journalctl -u usbflowd -f
 # atau foreground
 sudo usbflow server run -c ... --log-level debug
-# node/client/both: journalctl -u usbflow-node / usbflow-client / usbflow-both
+# peer: journalctl -u usbflow-peer -f
+# mode lama: journalctl -u usbflow-node / usbflow-client / usbflow-both
 ```
 
 ---
@@ -494,9 +475,11 @@ usbflow/
 │       │   ├── state.rs       # persistent state
 │       │   ├── sysfs.rs       # enumerasi USB dari sysfs
 │       │   ├── system.rs      # root/modprobe/sysfs helper
+│       │   ├── peer.rs        # daemon peer simetris (kirim + terima)
+│       │   ├── peer_config.rs # config peer.toml
 │       │   ├── tui.rs         # TUI kontrol/status via API dashboard
 │       │   ├── vhci.rs        # parser status + attach/detach vhci
-│       │   └── bin/usbflow.rs  # satu binary: node/client/both/server + CLI
+│       │   └── bin/usbflow.rs  # satu binary: peer + mode lama + CLI
 │       └── tests/handshake.rs # integrasi TCP
 ├── deploy/                    # systemd unit + contoh config
 └── docs/ARCHITECTURE.md

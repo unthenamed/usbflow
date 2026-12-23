@@ -43,6 +43,14 @@ pub struct TuiOptions {
     pub node_url: String,
     pub client_url: String,
     pub refresh: Duration,
+    /// True when the endpoints point at a symmetric peer (`/send`, `/receive`).
+    pub peer: bool,
+}
+
+/// Derive the send and receive role endpoints served by one peer dashboard.
+pub fn peer_role_urls(base: &str) -> (String, String) {
+    let base = base.trim().trim_end_matches('/');
+    (format!("{base}/send"), format!("{base}/receive"))
 }
 
 /// Convert a configured `web_listen` address into a browsable URL.
@@ -396,6 +404,7 @@ struct Flash {
 struct App {
     node_endpoint: HttpEndpoint,
     client_endpoint: HttpEndpoint,
+    peer: bool,
     node: Remote<NodeSnapshot>,
     client: Remote<ClientSnapshot>,
     screen: Screen,
@@ -411,10 +420,11 @@ struct App {
 }
 
 impl App {
-    fn new(node_endpoint: HttpEndpoint, client_endpoint: HttpEndpoint) -> Self {
+    fn new(node_endpoint: HttpEndpoint, client_endpoint: HttpEndpoint, peer: bool) -> Self {
         Self {
             node_endpoint,
             client_endpoint,
+            peer,
             node: Remote::default(),
             client: Remote::default(),
             screen: Screen::Node,
@@ -591,19 +601,21 @@ impl App {
             self.set_flash(format!("endpoint tidak valid: {err:#}"), true);
             return;
         }
+        let target = if self.peer { "peer tujuan" } else { "client" };
         let request = ActionRequest {
             endpoint: self.node_endpoint.clone(),
             path: "/api/clients",
             body: serde_json::json!({ "action": "add", "endpoint": value }),
-            error_label: "tambah client".into(),
-            success: format!("client {value} ditambahkan"),
+            error_label: format!("tambah {target}"),
+            success: format!("{target} {value} ditambahkan"),
         };
         self.dispatch(action_tx, request);
     }
 
     fn toggle_auto_approve(&mut self, action_tx: &Sender<ActionRequest>) {
         let Some(client) = &self.client.data else {
-            self.set_flash("data client belum tersedia", true);
+            let role = if self.peer { "terima" } else { "client" };
+            self.set_flash(format!("data {role} belum tersedia"), true);
             return;
         };
         let enabled = !client.auto_approve;
@@ -680,8 +692,13 @@ impl App {
                     KeyCode::Home => self.node_client_sel = 0,
                     KeyCode::End => self.node_client_sel = len.saturating_sub(1),
                     KeyCode::Char('a') => {
+                        let prompt = if self.peer {
+                            "Endpoint peer tujuan (host:port), mis. 10.8.0.2:3241"
+                        } else {
+                            "Endpoint client (host:port), mis. 10.8.0.2:3241"
+                        };
                         self.input = Some(InputState {
-                            prompt: "Endpoint client (host:port), mis. 10.8.0.2:3241",
+                            prompt,
                             value: String::new(),
                         });
                     }
@@ -692,10 +709,12 @@ impl App {
                             .as_ref()
                             .and_then(|node| node.clients.get(self.node_client_sel))
                         else {
-                            self.set_flash("tidak ada client terpilih", true);
+                            let what = if self.peer { "peer tujuan" } else { "client" };
+                            self.set_flash(format!("tidak ada {what} terpilih"), true);
                             return;
                         };
                         let endpoint = client.endpoint.clone();
+                        let target = if self.peer { "peer tujuan" } else { "client" };
                         let request = ActionRequest {
                             endpoint: self.node_endpoint.clone(),
                             path: "/api/clients",
@@ -703,8 +722,8 @@ impl App {
                                 "action": "remove",
                                 "endpoint": endpoint,
                             }),
-                            error_label: format!("hapus client {endpoint}"),
-                            success: format!("client {endpoint} dihapus"),
+                            error_label: format!("hapus {target} {endpoint}"),
+                            success: format!("{target} {endpoint} dihapus"),
                         };
                         self.dispatch(action_tx, request);
                     }
@@ -742,14 +761,25 @@ impl App {
                         self.client_port_sel = 0;
                     }
                     KeyCode::Char('a') => {
-                        self.node_action(action_tx, "approve", "node disetujui");
+                        let label = if self.peer {
+                            "peer disetujui"
+                        } else {
+                            "node disetujui"
+                        };
+                        self.node_action(action_tx, "approve", label);
                     }
                     KeyCode::Char('x') => {
-                        self.node_action(action_tx, "reject", "node ditolak");
+                        let label = if self.peer {
+                            "peer ditolak"
+                        } else {
+                            "node ditolak"
+                        };
+                        self.node_action(action_tx, "reject", label);
                     }
                     KeyCode::Char(' ') | KeyCode::Char('e') => {
                         let Some(node) = self.selected_client_node() else {
-                            self.set_flash("tidak ada node terpilih", true);
+                            let what = if self.peer { "peer" } else { "node" };
+                            self.set_flash(format!("tidak ada {what} terpilih"), true);
                             return;
                         };
                         let (action, label) = if node.enabled {
@@ -783,7 +813,8 @@ impl App {
                     KeyCode::End => self.client_port_sel = len.saturating_sub(1),
                     KeyCode::Char(' ') | KeyCode::Enter => {
                         let Some(node) = self.selected_client_node() else {
-                            self.set_flash("tidak ada node terpilih", true);
+                            let what = if self.peer { "peer" } else { "node" };
+                            self.set_flash(format!("tidak ada {what} terpilih"), true);
                             return;
                         };
                         let Some(port) = node.ports.get(self.client_port_sel) else {
@@ -828,7 +859,8 @@ impl App {
 
     fn node_action(&mut self, tx: &Sender<ActionRequest>, action: &str, label: &str) {
         let Some(node) = self.selected_client_node() else {
-            self.set_flash("tidak ada node terpilih", true);
+            let what = if self.peer { "peer" } else { "node" };
+            self.set_flash(format!("tidak ada {what} terpilih"), true);
             return;
         };
         let node_id = node.node_id.clone();
@@ -958,7 +990,7 @@ pub fn run(options: TuiOptions) -> Result<()> {
     )?;
     spawn_action_worker(action_rx, event_tx)?;
 
-    let mut app = App::new(node_endpoint, client_endpoint);
+    let mut app = App::new(node_endpoint, client_endpoint, options.peer);
     loop {
         while let Ok(event) = event_rx.try_recv() {
             let was_action = matches!(event, Event::Action(_));
@@ -1073,10 +1105,10 @@ fn draw(frame: &mut Frame, app: &App) {
         Screen::Client => render_client_screen(frame, body, app),
     }
     if app.help {
-        render_help(frame, area);
+        render_help(frame, area, app.peer);
     }
     if let Some(input) = &app.input {
-        render_input(frame, area, input);
+        render_input(frame, area, input, app.peer);
     }
 }
 
@@ -1096,6 +1128,11 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     };
     let (node_text, node_style) = connection_badge(&app.node);
     let (client_text, client_style) = connection_badge(&app.client);
+    let (node_label, client_label, node_role, client_role) = if app.peer {
+        ("[1] Kirim", "[2] Terima", "kirim: ", "terima: ")
+    } else {
+        ("[1] Node", "[2] Client", "node: ", "client: ")
+    };
     let line = Line::from(vec![
         Span::styled(
             " usbflow ",
@@ -1105,20 +1142,22 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        tab("[1] Node", app.screen == Screen::Node),
+        tab(node_label, app.screen == Screen::Node),
         Span::raw(" "),
-        tab("[2] Client", app.screen == Screen::Client),
+        tab(client_label, app.screen == Screen::Client),
         Span::raw("  │  "),
-        Span::styled("node: ", muted()),
+        Span::styled(node_role, muted()),
         Span::styled(node_text, node_style),
         Span::raw("  "),
-        Span::styled("client: ", muted()),
+        Span::styled(client_role, muted()),
         Span::styled(client_text, client_style),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }
 
 fn render_node_screen(frame: &mut Frame, area: Rect, app: &App) {
+    let role = if app.peer { "kirim" } else { "node" };
+    let role_title = if app.peer { "Kirim" } else { "Node" };
     let Some(snapshot) = &app.node.data else {
         let chunks = Layout::vertical([
             Constraint::Length(1),
@@ -1129,13 +1168,13 @@ fn render_node_screen(frame: &mut Frame, area: Rect, app: &App) {
         render_summary_line(
             frame,
             chunks[0],
-            format!("node  {}", app.node_endpoint.url),
+            format!("{role}  {}", app.node_endpoint.url),
             app.node.error.as_deref(),
         );
         render_unavailable(
             frame,
             chunks[1],
-            "Node",
+            role_title,
             &app.node_endpoint.url,
             app.node.error.as_deref(),
         );
@@ -1163,7 +1202,7 @@ fn render_node_screen(frame: &mut Frame, area: Rect, app: &App) {
         frame,
         chunks[0],
         format!(
-            "node  {} ({})  v{}  usbip={}{}",
+            "{role}  {} ({})  v{}  usbip={}{}",
             snapshot.node.name,
             snapshot.node.node_id,
             snapshot.node.version,
@@ -1313,17 +1352,22 @@ fn render_node_detail(frame: &mut Frame, area: Rect, app: &App, snapshot: &NodeS
 
 fn render_node_clients(frame: &mut Frame, area: Rect, app: &App, snapshot: &NodeSnapshot) {
     let focused = app.node_panel == NodePanel::Clients;
+    let title = if app.peer {
+        "Peer tujuan"
+    } else {
+        "Client control"
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style(focused))
-        .title(format!(" Client control ({}) ", snapshot.clients.len()));
+        .title(format!(" {title} ({}) ", snapshot.clients.len()));
     if snapshot.clients.is_empty() {
-        frame.render_widget(
-            Paragraph::new("Belum ada client. Tekan a untuk menambah endpoint control.")
-                .style(muted())
-                .block(block),
-            area,
-        );
+        let empty = if app.peer {
+            "Belum ada peer tujuan. Tekan a untuk menambah endpoint control peer."
+        } else {
+            "Belum ada client. Tekan a untuk menambah endpoint control."
+        };
+        frame.render_widget(Paragraph::new(empty).style(muted()).block(block), area);
         return;
     }
     let header = Row::new(vec!["ENDPOINT", "STATUS", "LINK", "MESSAGE"])
@@ -1358,6 +1402,8 @@ fn render_node_clients(frame: &mut Frame, area: Rect, app: &App, snapshot: &Node
 }
 
 fn render_client_screen(frame: &mut Frame, area: Rect, app: &App) {
+    let role = if app.peer { "terima" } else { "client" };
+    let role_title = if app.peer { "Terima" } else { "Client" };
     let Some(snapshot) = &app.client.data else {
         let chunks = Layout::vertical([
             Constraint::Length(1),
@@ -1368,13 +1414,13 @@ fn render_client_screen(frame: &mut Frame, area: Rect, app: &App) {
         render_summary_line(
             frame,
             chunks[0],
-            format!("client  {}", app.client_endpoint.url),
+            format!("{role}  {}", app.client_endpoint.url),
             app.client.error.as_deref(),
         );
         render_unavailable(
             frame,
             chunks[1],
-            "Client",
+            role_title,
             &app.client_endpoint.url,
             app.client.error.as_deref(),
         );
@@ -1396,8 +1442,9 @@ fn render_client_screen(frame: &mut Frame, area: Rect, app: &App) {
         frame,
         chunks[0],
         format!(
-            "client  auto-approve={}  node={} (online {})",
+            "{role}  auto-approve={}  {}={} (online {})",
             if snapshot.auto_approve { "on" } else { "off" },
+            if app.peer { "peer" } else { "node" },
             snapshot.nodes.len(),
             online
         ),
@@ -1411,23 +1458,27 @@ fn render_client_screen(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_client_nodes(frame: &mut Frame, area: Rect, app: &App, snapshot: &ClientSnapshot) {
     let focused = app.client_panel == ClientPanel::Nodes;
+    let title = if app.peer { "Peer" } else { "Node" };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style(focused))
-        .title(format!(" Node ({}) ", snapshot.nodes.len()));
+        .title(format!(" {title} ({}) ", snapshot.nodes.len()));
     if snapshot.nodes.is_empty() {
-        frame.render_widget(
-            Paragraph::new(
-                "Belum ada node terhubung. Node harus mendial endpoint control client ini.",
-            )
-            .style(muted())
-            .block(block),
-            area,
-        );
+        let empty = if app.peer {
+            "Belum ada peer terhubung. Peer lain harus mendial endpoint control peer ini."
+        } else {
+            "Belum ada node terhubung. Node harus mendial endpoint control client ini."
+        };
+        frame.render_widget(Paragraph::new(empty).style(muted()).block(block), area);
         return;
     }
-    let header =
-        Row::new(vec!["STATUS", "ON", "NODE", "PEER"]).style(muted().add_modifier(Modifier::BOLD));
+    let (id_column, addr_column) = if app.peer {
+        ("PEER", "ADDR")
+    } else {
+        ("NODE", "PEER")
+    };
+    let header = Row::new(vec!["STATUS", "ON", id_column, addr_column])
+        .style(muted().add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = snapshot
         .nodes
         .iter()
@@ -1472,21 +1523,21 @@ fn render_client_ports(frame: &mut Frame, area: Rect, app: &App, snapshot: &Clie
         .border_style(border_style(focused))
         .title(title);
     let Some(node) = selected_node else {
-        frame.render_widget(
-            Paragraph::new("Pilih node untuk melihat port-nya.")
-                .style(muted())
-                .block(block),
-            area,
-        );
+        let text = if app.peer {
+            "Pilih peer untuk melihat port-nya."
+        } else {
+            "Pilih node untuk melihat port-nya."
+        };
+        frame.render_widget(Paragraph::new(text).style(muted()).block(block), area);
         return;
     };
     if node.ports.is_empty() {
-        frame.render_widget(
-            Paragraph::new("Node ini belum melaporkan port USB.")
-                .style(muted())
-                .block(block),
-            area,
-        );
+        let text = if app.peer {
+            "Peer ini belum melaporkan port USB."
+        } else {
+            "Node ini belum melaporkan port USB."
+        };
+        frame.render_widget(Paragraph::new(text).style(muted()).block(block), area);
         return;
     }
     let header = Row::new(vec![
@@ -1688,7 +1739,11 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(message), chunks[1]);
 }
 
-fn render_help(frame: &mut Frame, area: Rect) {
+fn render_help(frame: &mut Frame, area: Rect, peer: bool) {
+    let send = if peer { "Kirim" } else { "Node" };
+    let receive = if peer { "Terima" } else { "Client" };
+    let target = if peer { "Peer tujuan" } else { "Client" };
+    let remote = if peer { "peer" } else { "node" };
     let width = area.width.saturating_sub(4).clamp(40, 82);
     let height = area.height.saturating_sub(2).clamp(10, 22);
     let rect = centered_rect(area, width, height);
@@ -1698,28 +1753,36 @@ fn render_help(frame: &mut Frame, area: Rect) {
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Line::from("  q / Ctrl-C        keluar"),
-        Line::from("  1 / 2             layar Node / Client"),
+        Line::from(format!("  1 / 2             layar {send} / {receive}")),
         Line::from("  Tab / Shift-Tab   pindah fokus panel"),
         Line::from("  ↑↓ / j k          pindah pilihan"),
         Line::from("  r                 segarkan sekarang"),
-        Line::from("  t                 toggle auto-approve client"),
+        Line::from("  t                 toggle auto-approve"),
         Line::from("  ?                 tutup bantuan"),
         Line::from(""),
         Line::from(Span::styled(
-            "Layar Node",
+            format!("Layar {send}"),
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Line::from("  Port: Space/Enter      aktif/nonaktifkan ekspor port"),
-        Line::from("  Client: a              tambah endpoint client"),
-        Line::from("  Client: d / Delete     hapus endpoint terpilih"),
+        Line::from(format!("  {target}: a              tambah endpoint")),
+        Line::from(format!(
+            "  {target}: d / Delete     hapus endpoint terpilih"
+        )),
         Line::from(""),
         Line::from(Span::styled(
-            "Layar Client",
+            format!("Layar {receive}"),
             Style::default().add_modifier(Modifier::BOLD),
         )),
-        Line::from("  Node: a / x            setujui / tolak node"),
-        Line::from("  Node: Space / e        aktif/nonaktifkan node"),
-        Line::from("  Node: d                detach semua device node"),
+        Line::from(format!(
+            "  {remote}: a / x            setujui / tolak {remote}"
+        )),
+        Line::from(format!(
+            "  {remote}: Space / e        aktif/nonaktifkan {remote}"
+        )),
+        Line::from(format!(
+            "  {remote}: d                detach semua device {remote}"
+        )),
         Line::from("  Port: Space / Enter    aktif/nonaktifkan auto-attach port"),
     ];
     frame.render_widget(Clear, rect);
@@ -1733,14 +1796,19 @@ fn render_help(frame: &mut Frame, area: Rect) {
     frame.render_widget(paragraph, rect);
 }
 
-fn render_input(frame: &mut Frame, area: Rect, input: &InputState) {
+fn render_input(frame: &mut Frame, area: Rect, input: &InputState, peer: bool) {
     let width = area.width.saturating_sub(4).clamp(32, 76);
     let rect = centered_rect(area, width, 4);
     frame.render_widget(Clear, rect);
+    let title = if peer {
+        " Tambah peer tujuan "
+    } else {
+        " Tambah client endpoint "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
-        .title(" Tambah client endpoint ");
+        .title(title);
     let lines = vec![
         Line::from(Span::styled(input.prompt, muted())),
         Line::from(vec![
@@ -1789,6 +1857,17 @@ mod tests {
         assert!(HttpEndpoint::parse("https://example.test").is_err());
         assert!(HttpEndpoint::parse("http://[::1").is_err());
         assert!(HttpEndpoint::parse("http://host:0").is_err());
+    }
+
+    #[test]
+    fn peer_base_url_maps_to_send_and_receive_roles() {
+        let (send, receive) = peer_role_urls("http://127.0.0.1:8080/");
+        assert_eq!(send, "http://127.0.0.1:8080/send");
+        assert_eq!(receive, "http://127.0.0.1:8080/receive");
+        let send_endpoint = HttpEndpoint::parse(&send).unwrap();
+        let receive_endpoint = HttpEndpoint::parse(&receive).unwrap();
+        assert_eq!(send_endpoint.base_path, "/send");
+        assert_eq!(receive_endpoint.base_path, "/receive");
     }
 
     #[test]
