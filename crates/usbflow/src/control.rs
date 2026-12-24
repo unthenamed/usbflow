@@ -171,7 +171,7 @@ impl JsonStream {
                 }
                 return serde_json::from_str(text)
                     .map(Some)
-                    .with_context(|| format!("invalid control message: {text}"));
+                    .context("invalid control message");
             }
             if self.buf.len() > MAX_CONTROL_LINE {
                 bail!("control line exceeds {MAX_CONTROL_LINE} bytes");

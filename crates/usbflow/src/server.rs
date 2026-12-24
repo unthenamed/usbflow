@@ -123,6 +123,10 @@ impl Server {
                 tracing::warn!(busid, "device listed in `export` is not present");
                 continue;
             };
+            if dev.is_virtual() || dev.device.b_device_class == 0x09 {
+                tracing::warn!(busid, "refusing to pre-export a virtual device or hub");
+                continue;
+            }
             if !self.cfg.allows_device(&dev.device.busid, &dev.vid_pid()) {
                 tracing::warn!(busid, "device listed in `export` is not allowed by ACL");
                 continue;
@@ -138,7 +142,7 @@ impl Server {
                 tracing::info!(busid, "already exported");
                 continue;
             }
-            let _guard = self.device_ops.lock().unwrap();
+            let _guard = self.device_ops.lock().unwrap_or_else(|e| e.into_inner());
             match export::bind(&self.sysfs, busid, self.cfg.modprobe) {
                 Ok(info) => {
                     let record = ExportRecord {
@@ -163,7 +167,7 @@ impl Server {
 
     /// Drop state entries for devices that are no longer exported.
     fn reconcile_state(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entries: Vec<(String, ExportRecord)> = state
             .entries()
             .map(|(busid, rec)| (busid.clone(), rec.clone()))
@@ -292,16 +296,16 @@ impl Server {
             }
         };
 
-        if header.version == 0 {
-            let _ = usbip_proto::send_op(&mut stream, header.reply_code(), ST_NA);
-            bail!("peer sent a zero protocol version");
-        }
         if header.version != USBIP_VERSION {
-            tracing::debug!(
+            tracing::warn!(
                 %peer,
                 version = format_args!("{:#06x}", header.version),
-                "peer uses a different USB/IP version"
+                expected = format_args!("{USBIP_VERSION:#06x}"),
+                "unsupported USB/IP protocol version"
             );
+            usbip_proto::send_op(&mut stream, header.reply_code(), ST_NA)?;
+            stream.flush().ok();
+            return Ok(());
         }
 
         match header.code {
@@ -335,8 +339,8 @@ impl Server {
     fn exportable_devices(&self) -> Result<Vec<ExportableDevice>> {
         let mut out = Vec::new();
         for dev in self.sysfs.devices()? {
-            if dev.device.b_device_class == 0x09 {
-                continue; // never export hubs (loops / recursion)
+            if dev.device.b_device_class == 0x09 || dev.is_virtual() {
+                continue; // never export hubs or local vhci devices
             }
             if !self.device_allowed(&dev.device.busid, &dev.vid_pid()) {
                 continue;
@@ -391,14 +395,19 @@ impl Server {
             stream.flush().ok();
             return Ok(());
         }
-        if dev.device.b_device_class == 0x09 {
-            tracing::warn!(%peer, busid, "refusing to export a hub");
+        if dev.device.b_device_class == 0x09 || dev.is_virtual() {
+            tracing::warn!(%peer, busid, "refusing to export a hub or virtual device");
             usbip_proto::send_import_error(stream, ST_NA)?;
             stream.flush().ok();
             return Ok(());
         }
 
-        let _guard = self.device_ops.lock().unwrap();
+        let _guard = self.device_ops.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutdown.load(Ordering::Relaxed) {
+            usbip_proto::send_import_error(stream, ST_NA)?;
+            stream.flush().ok();
+            return Ok(());
+        }
         let dev = match self.sysfs.find(&busid)? {
             Some(dev) => dev,
             None => {
@@ -407,6 +416,21 @@ impl Server {
                 return Ok(());
             }
         };
+        // The device on a busid can be replaced between the unlocked check
+        // above and taking `device_ops` (replug/mode switch). Re-check the
+        // policy and reject hubs/virtual devices on the fresh snapshot.
+        if !self.device_allowed(&dev.device.busid, &dev.vid_pid()) {
+            tracing::warn!(%peer, busid, "import denied by ACL/selection");
+            usbip_proto::send_import_error(stream, ST_NODEV)?;
+            stream.flush().ok();
+            return Ok(());
+        }
+        if dev.device.b_device_class == 0x09 || dev.is_virtual() {
+            tracing::warn!(%peer, busid, "refusing to export a hub or virtual device");
+            usbip_proto::send_import_error(stream, ST_NA)?;
+            stream.flush().ok();
+            return Ok(());
+        }
 
         if !dev.is_exported() {
             if !self.cfg.auto_bind {
@@ -453,7 +477,7 @@ impl Server {
             stream.flush().ok();
             return Ok(());
         }
-        if dev.driver.as_deref() != Some(USBIP_HOST_DRIVER) {
+        if dev.driver.as_deref() != Some(USBIP_HOST_DRIVER) || dev.is_virtual() {
             tracing::warn!(%peer, busid, driver = ?dev.driver, "device not bound to usbip-host");
             usbip_proto::send_import_error(stream, ST_NA)?;
             stream.flush().ok();
@@ -494,10 +518,24 @@ impl Server {
             dev = fresh;
         }
 
+        // The socket remains shared with the kernel now, but bound the
+        // userspace reply write so a peer that stops reading cannot hold the
+        // global device lock or leave an untracked bound device forever.
+        let reply_timeout = Duration::from_secs(self.cfg.handshake_timeout_secs.min(5));
+        stream.set_write_timeout(Some(reply_timeout)).ok();
         let sent = usbip_proto::send_import_reply(stream, &dev.device).and_then(|_| stream.flush());
+        stream.set_write_timeout(None).ok();
         if let Err(err) = sent {
             // Undo the handoff so the server is not left with a dead session.
-            let _ = system::write_sysfs(&sockfd_attr, "-1");
+            if let Err(cleanup) = system::write_sysfs(&sockfd_attr, "-1") {
+                tracing::error!(
+                    %peer,
+                    busid,
+                    error = %cleanup,
+                    "cannot undo failed import handoff"
+                );
+            }
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
             return Err(err).context("sending import reply");
         }
 
@@ -520,21 +558,47 @@ impl Server {
             speed = dev.device.speed_name(),
             "device imported"
         );
+        if let Err(err) = self.spawn_session_monitor(busid.clone(), session_id) {
+            // Without a monitor the kernel session would stay attached and
+            // the device would remain busy forever; undo the handoff.
+            tracing::error!(%busid, error = %err, "cannot start session monitor; rolling back import");
+            self.remove_session(&busid, session_id);
+            if let Err(cleanup) = system::write_sysfs(&sockfd_attr, "-1") {
+                tracing::error!(%busid, error = %cleanup, "cannot undo import after monitor failure");
+            }
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+            if self.cfg.auto_unbind {
+                let record = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|state| state.get(&busid).cloned());
+                if let Some(record) = record {
+                    if record.managed {
+                        if let Err(err) =
+                            export::unbind(&self.sysfs, &busid, record.original_driver.as_deref())
+                        {
+                            tracing::warn!(%busid, error = %err, "cannot release device after monitor failure");
+                        } else if let Ok(mut state) = self.state.lock() {
+                            let _ = state.remove(&busid);
+                        }
+                    }
+                }
+            }
+            return Err(err);
+        }
         drop(_guard);
-
-        self.spawn_session_monitor(busid, session_id);
         Ok(())
     }
 
-    fn spawn_session_monitor(self: &Arc<Self>, busid: String, session_id: u64) {
+    fn spawn_session_monitor(self: &Arc<Self>, busid: String, session_id: u64) -> Result<()> {
         let this = Arc::clone(self);
         let thread_busid = busid.clone();
-        let spawned = thread::Builder::new()
+        thread::Builder::new()
             .name(format!("monitor-{busid}"))
-            .spawn(move || this.monitor_session(&thread_busid, session_id));
-        if let Err(err) = spawned {
-            tracing::warn!(%busid, error = %err, "cannot spawn session monitor");
-        }
+            .spawn(move || this.monitor_session(&thread_busid, session_id))
+            .map(|_| ())
+            .with_context(|| format!("cannot spawn monitor thread for {busid}"))
     }
 
     fn monitor_session(&self, busid: &str, session_id: u64) {
@@ -556,8 +620,10 @@ impl Server {
             }
         }
 
-        // If a newer session already replaced ours, do not touch the device:
-        // the new client may be using it right now.
+        // Serialize with imports and other device sysfs operations before
+        // deciding the device is idle. A newer session may have replaced ours
+        // between the poll loop and here; in that case leave it alone.
+        let _guard = self.device_ops.lock().unwrap_or_else(|e| e.into_inner());
         let Some(session) = self.remove_session(busid, session_id) else {
             tracing::debug!(busid, "old session monitor exiting; a newer session exists");
             return;
@@ -569,23 +635,33 @@ impl Server {
             "client disconnected"
         );
 
-        if self.cfg.auto_unbind {
-            let _guard = self.device_ops.lock().unwrap();
-            let record = self
-                .state
-                .lock()
-                .ok()
-                .and_then(|state| state.get(busid).cloned());
-            if let Some(record) = record {
-                if record.managed {
-                    if let Err(err) =
-                        export::unbind(&self.sysfs, busid, record.original_driver.as_deref())
-                    {
-                        tracing::warn!(busid, error = %err, "cannot release device");
-                    }
-                    if let Ok(mut state) = self.state.lock() {
-                        let _ = state.remove(busid);
-                    }
+        if !self.cfg.auto_unbind {
+            return;
+        }
+        let still_used = self
+            .sysfs
+            .find(busid)
+            .ok()
+            .flatten()
+            .map(|dev| dev.is_in_use())
+            .unwrap_or(false);
+        if still_used {
+            tracing::debug!(busid, "device became busy again; not unbinding");
+            return;
+        }
+        let record = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.get(busid).cloned());
+        if let Some(record) = record {
+            if record.managed {
+                if let Err(err) =
+                    export::unbind(&self.sysfs, busid, record.original_driver.as_deref())
+                {
+                    tracing::warn!(busid, error = %err, "cannot release device");
+                } else if let Ok(mut state) = self.state.lock() {
+                    let _ = state.remove(busid);
                 }
             }
         }
@@ -601,26 +677,29 @@ impl Server {
     }
 
     fn shutdown_all(&self) {
-        if !self.cfg.auto_unbind {
-            return;
-        }
-        let records: Vec<(String, ExportRecord)> = match self.state.lock() {
-            Ok(state) => state
-                .entries()
-                .map(|(busid, rec)| (busid.clone(), rec.clone()))
-                .collect(),
-            Err(_) => return,
-        };
-        let _guard = self.device_ops.lock().unwrap();
-        for (busid, record) in records {
-            if !record.managed {
-                continue;
-            }
-            if let Err(err) = export::unbind(&self.sysfs, &busid, record.original_driver.as_deref())
-            {
-                tracing::warn!(busid, error = %err, "cannot release device at shutdown");
-            } else if let Ok(mut state) = self.state.lock() {
-                let _ = state.remove(&busid);
+        // Serialize with imports that may be in the middle of a kernel
+        // handoff; any import still waiting for `device_ops` sees `shutdown`
+        // and aborts before binding or handing off a socket.
+        let _guard = self.device_ops.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cfg.auto_unbind {
+            let records: Vec<(String, ExportRecord)> = match self.state.lock() {
+                Ok(state) => state
+                    .entries()
+                    .map(|(busid, rec)| (busid.clone(), rec.clone()))
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            for (busid, record) in records {
+                if !record.managed {
+                    continue;
+                }
+                if let Err(err) =
+                    export::unbind(&self.sysfs, &busid, record.original_driver.as_deref())
+                {
+                    tracing::warn!(busid, error = %err, "cannot release device at shutdown");
+                } else if let Ok(mut state) = self.state.lock() {
+                    let _ = state.remove(&busid);
+                }
             }
         }
         if let Ok(mut sessions) = self.sessions.lock() {
@@ -678,6 +757,9 @@ pub fn device_exportability(cfg: &Config, sysfs: &Sysfs, busid: &str) -> Result<
     }
     if dev.device.b_device_class == 0x09 {
         return Ok("hub (not exportable)".into());
+    }
+    if dev.is_virtual() {
+        return Ok("virtual/local vhci device (not exportable)".into());
     }
     if dev.is_exported() {
         if dev.is_in_use() {

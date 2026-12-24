@@ -6,8 +6,6 @@
 //! directions lives here; the TUI edits this file directly.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -15,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::Endpoint;
 use crate::client_config::ClientConfig;
-use crate::config::{AuthConfig, DEFAULT_MIN_TOKEN_LEN};
+use crate::config::{parse_toml, validate_token_chars, AuthConfig, DEFAULT_MIN_TOKEN_LEN};
 use crate::node_config::NodeConfig;
 use crate::system;
 
@@ -137,32 +135,14 @@ impl PeerConfig {
     pub fn load_unchecked(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
-        toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))
+        parse_toml(&raw, path)
     }
 
     /// Write this config atomically as TOML, creating parent directories.
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate_structure()?;
         let body = toml::to_string_pretty(self).context("cannot serialize peer config")?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("cannot create {}", parent.display()))?;
-            }
-        }
-        let tmp = path.with_extension("toml.tmp");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("cannot write {}", tmp.display()))?;
-        file.write_all(body.as_bytes())
-            .and_then(|_| file.sync_all())
-            .with_context(|| format!("cannot write {}", tmp.display()))?;
-        fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
-        Ok(())
+        system::write_file_atomic(path, body.as_bytes(), 0o600)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -231,6 +211,7 @@ impl PeerConfig {
             if token.is_empty() {
                 bail!("`auth.token` is empty");
             }
+            validate_token_chars(token)?;
             let min = DEFAULT_MIN_TOKEN_LEN.max(self.auth.min_token_len);
             if token.len() < min {
                 bail!(
@@ -459,6 +440,25 @@ token_file = "{}"
         loaded.save(&path).unwrap();
         let loaded = PeerConfig::load(&path).unwrap();
         assert_eq!(loaded.token().unwrap(), "0123456789abcdef0123456789abcdef");
+    }
+
+    #[test]
+    fn rejects_whitespace_token_and_sanitizes_toml_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peer.toml");
+        let mut cfg = PeerConfig::default();
+        cfg.auth.token = Some("0123456789abcdef with space".into());
+        assert!(cfg.validate_structure().is_err());
+
+        fs::write(
+            &path,
+            "peer_id = \"a\"\nauth = { token = \"0123456789abcdef0123456789abcdef\" } broken\n",
+        )
+        .unwrap();
+        let err = PeerConfig::load_unchecked(&path).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(!text.contains("0123456789abcdef0123456789abcdef"));
+        assert!(text.contains("invalid TOML"));
     }
 
     #[test]

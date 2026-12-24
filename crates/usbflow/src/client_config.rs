@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use crate::config::{AuthConfig, DEFAULT_MIN_TOKEN_LEN};
+use crate::config::{parse_toml, AuthConfig, DEFAULT_MIN_TOKEN_LEN};
 
 pub const DEFAULT_CLIENT_CONFIG: &str = "/etc/usbflow/client.toml";
 
@@ -89,8 +89,7 @@ impl ClientConfig {
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
-        let cfg: Self =
-            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
+        let cfg: Self = parse_toml(&raw, path)?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -107,6 +106,9 @@ impl ClientConfig {
         }
         if self.retry_ms == 0 {
             bail!("`retry_ms` must be greater than zero");
+        }
+        if self.auth.min_token_len < DEFAULT_MIN_TOKEN_LEN {
+            bail!("auth.min_token_len must be at least {DEFAULT_MIN_TOKEN_LEN}");
         }
         self.token()?;
         Ok(())

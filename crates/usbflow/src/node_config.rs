@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::client::Endpoint;
-use crate::config::{AuthConfig, Config, DEFAULT_MIN_TOKEN_LEN};
+use crate::config::{parse_toml, AuthConfig, Config, DEFAULT_MIN_TOKEN_LEN};
 use crate::system;
 
 pub const DEFAULT_NODE_CONFIG: &str = "/etc/usbflow/node.toml";
@@ -92,8 +92,7 @@ impl NodeConfig {
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
-        let cfg: Self =
-            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
+        let cfg: Self = parse_toml(&raw, path)?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -113,6 +112,9 @@ impl NodeConfig {
         }
         if self.max_sessions == 0 {
             bail!("`max_sessions` must be greater than zero");
+        }
+        if self.auth.min_token_len < DEFAULT_MIN_TOKEN_LEN {
+            bail!("auth.min_token_len must be at least {DEFAULT_MIN_TOKEN_LEN}");
         }
         let id = self.node_id();
         if id.len() > 64

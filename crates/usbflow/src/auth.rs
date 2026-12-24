@@ -24,6 +24,9 @@ use usbip_proto::{OpHeader, ST_NA};
 const MAGIC: &[u8; 8] = b"USBFLOW/";
 const LINE_PREFIX: &str = "USBFLOW/1";
 const MAX_LINE: usize = 1024;
+/// Upper bound for configured tokens. Fixed-size comparison below covers this
+/// whole range regardless of the actual secret length.
+pub const MAX_TOKEN_LEN: usize = 512;
 
 pub enum FirstPacket {
     /// The peer authenticated successfully; read the USB/IP header next.
@@ -47,8 +50,8 @@ pub fn server_handshake(
         .context("connection closed before the USB/IP header")?;
 
     if &first == MAGIC {
-        let mut line = String::from_utf8_lossy(&first).into_owned();
-        read_line_rest(stream, &mut line)?;
+        let bytes = read_line_with_prefix(stream, &first).context("reading auth line")?;
+        let line = String::from_utf8(bytes).context("auth line is not valid UTF-8")?;
         let token = match token {
             Some(token) => token,
             None => {
@@ -83,7 +86,9 @@ pub fn client_authenticate(stream: &mut TcpStream, token: &str) -> Result<()> {
     send_line(stream, &format!("{LINE_PREFIX} AUTH {token}"))?;
     stream.flush().ok();
 
-    let mut line = read_line(stream).context("server closed the connection during auth")?;
+    let bytes =
+        read_line_with_prefix(stream, &[]).context("server closed the connection during auth")?;
+    let mut line = String::from_utf8(bytes).context("auth reply is not valid UTF-8")?;
     trim_newline(&mut line);
     if line == format!("{LINE_PREFIX} OK") {
         return Ok(());
@@ -94,13 +99,19 @@ pub fn client_authenticate(stream: &mut TcpStream, token: &str) -> Result<()> {
     bail!("unexpected auth reply from server: {line:?}")
 }
 
-/// Constant-time-ish comparison for shared secrets.
+/// Constant-time comparison for shared secrets.
+///
+/// The loop always visits the fixed token maximum, so timing does not leak the
+/// configured secret length. Tokens longer than [`MAX_TOKEN_LEN`] are rejected
+/// during configuration validation.
 pub fn ct_eq(a: &str, b: &str) -> bool {
     let a = a.as_bytes();
     let b = b.as_bytes();
     let mut diff = a.len() ^ b.len();
-    let max = a.len().max(b.len());
-    for i in 0..max {
+    if a.len() > MAX_TOKEN_LEN || b.len() > MAX_TOKEN_LEN {
+        return false;
+    }
+    for i in 0..MAX_TOKEN_LEN {
         let x = a.get(i).copied().unwrap_or(0);
         let y = b.get(i).copied().unwrap_or(0);
         diff |= usize::from(x ^ y);
@@ -116,38 +127,21 @@ fn parse_auth_line(line: &str) -> Result<&str> {
     }
 }
 
-fn read_line_rest(stream: &mut TcpStream, out: &mut String) -> Result<()> {
+fn read_line_with_prefix(stream: &mut TcpStream, prefix: &[u8]) -> Result<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    if out.len() >= MAX_LINE && !out.contains(&b'\n') {
+        bail!("auth line too long");
+    }
     let mut buf = [0u8; 1];
-    while out.len() < MAX_LINE {
+    while !out.contains(&b'\n') {
+        if out.len() >= MAX_LINE {
+            bail!("auth line too long");
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
-            Ok(_) => {
-                out.push(buf[0] as char);
-                if buf[0] == b'\n' {
-                    return Ok(());
-                }
-            }
+            Ok(_) => out.push(buf[0]),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err).context("reading auth line"),
-        }
-    }
-    bail!("auth line too long")
-}
-
-fn read_line(stream: &mut TcpStream) -> Result<String> {
-    let mut out = String::new();
-    let mut buf = [0u8; 1];
-    while out.len() < MAX_LINE {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(_) => {
-                out.push(buf[0] as char);
-                if buf[0] == b'\n' {
-                    break;
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err).context("reading auth reply"),
         }
     }
     Ok(out)
@@ -231,6 +225,19 @@ mod tests {
             }
         });
         usbip_proto::send_op(&mut client, usbip_proto::OP_REQ_DEVLIST, 0).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn unicode_token_roundtrips_as_utf8() {
+        let (mut client, mut server) = pair();
+        let token = "rahasia-é-🔐-0123456789";
+        let handle = thread::spawn(move || {
+            let first =
+                server_handshake(&mut server, true, Some("rahasia-é-🔐-0123456789")).unwrap();
+            assert!(matches!(first, FirstPacket::Authenticated));
+        });
+        client_authenticate(&mut client, token).unwrap();
         handle.join().unwrap();
     }
 

@@ -3,12 +3,14 @@
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use usbip_proto::{
     self, check_status, ExportableDevice, UsbDevice, OP_REP_DEVLIST, OP_REP_IMPORT, OP_REQ_DEVLIST,
-    OP_REQ_IMPORT, ST_DEV_BUSY, ST_DEV_ERR, ST_NODEV, ST_OK,
+    OP_REQ_IMPORT, ST_DEV_BUSY, ST_DEV_ERR, ST_NODEV, ST_OK, USBIP_VERSION,
 };
 
 use crate::auth;
@@ -36,10 +38,11 @@ impl Endpoint {
             let (host, tail) = rest
                 .split_once(']')
                 .with_context(|| format!("invalid IPv6 endpoint {input:?}"))?;
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                bail!("invalid IPv6 endpoint {input:?}");
+            }
             let port = match tail.strip_prefix(':') {
-                Some(p) => p
-                    .parse()
-                    .with_context(|| format!("invalid port in {input:?}"))?,
+                Some(p) => parse_endpoint_port(p, input)?,
                 None if tail.is_empty() => crate::config::DEFAULT_PORT,
                 _ => bail!("invalid endpoint {input:?}"),
             };
@@ -56,12 +59,20 @@ impl Endpoint {
             }
             return Ok(Self {
                 host: host.to_string(),
-                port: port
-                    .parse()
-                    .with_context(|| format!("invalid port in {input:?}"))?,
+                port: parse_endpoint_port(port, input)?,
             });
         }
-        // Bare hostname, bare IPv4, or bare IPv6 (no port).
+        if colon_count > 1 {
+            // Only a complete bracketed IPv6 address may carry a port.
+            if input.parse::<std::net::Ipv6Addr>().is_err() {
+                bail!("IPv6 addresses must be wrapped in brackets when a port is given: {input:?}");
+            }
+            return Ok(Self {
+                host: input.to_string(),
+                port: crate::config::DEFAULT_PORT,
+            });
+        }
+        // Bare hostname or IPv4.
         Ok(Self {
             host: input.to_string(),
             port: crate::config::DEFAULT_PORT,
@@ -76,20 +87,17 @@ impl Endpoint {
         }
     }
 
-    /// Resolve the endpoint to its first address.
-    pub fn resolve_one(&self) -> Result<SocketAddr> {
-        (self.host.as_str(), self.port)
-            .to_socket_addrs()
-            .with_context(|| format!("cannot resolve {}", self.display()))?
+    /// Resolve the endpoint to its first address, bounded by `timeout`.
+    pub fn resolve_one_timeout(&self, timeout: Duration) -> Result<SocketAddr> {
+        resolve_addrs(&self.host, self.port, timeout)?
+            .into_iter()
             .next()
             .with_context(|| format!("{} resolved to no address", self.display()))
     }
 
     fn connect(&self, timeout: Duration) -> Result<TcpStream> {
-        let addrs: Vec<_> = (self.host.as_str(), self.port)
-            .to_socket_addrs()
-            .with_context(|| format!("cannot resolve {}", self.display()))?
-            .collect();
+        let addrs = resolve_addrs(&self.host, self.port, timeout)
+            .with_context(|| format!("cannot resolve {}", self.display()))?;
         let mut last_err = None;
         for addr in addrs {
             match TcpStream::connect_timeout(&addr, timeout) {
@@ -107,6 +115,47 @@ impl Endpoint {
             None => bail!("cannot resolve {}", self.display()),
         }
     }
+}
+
+fn resolve_addrs(host: &str, port: u16, timeout: Duration) -> Result<Vec<SocketAddr>> {
+    let (tx, rx) = mpsc::channel();
+    let lookup_host = host.to_string();
+    thread::Builder::new()
+        .name("usbflow-resolve".into())
+        .spawn(move || {
+            let result = (lookup_host.as_str(), port)
+                .to_socket_addrs()
+                .map(|addrs| addrs.collect::<Vec<_>>());
+            let _ = tx.send(result);
+        })
+        .context("cannot spawn resolver thread")?;
+    let addrs = match rx.recv_timeout(timeout) {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(err)) => return Err(err).with_context(|| format!("cannot resolve {host}:{port}")),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            bail!("resolving {host}:{port} timed out")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            bail!("resolver thread failed for {host}:{port}")
+        }
+    };
+    if addrs.is_empty() {
+        bail!("{host}:{port} resolved to no address");
+    }
+    Ok(addrs)
+}
+
+fn parse_endpoint_port(raw: &str, input: &str) -> Result<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("invalid port in {input:?}");
+    }
+    let port: u16 = raw
+        .parse()
+        .with_context(|| format!("invalid port in {input:?}"))?;
+    if port == 0 {
+        bail!("port must be greater than zero in {input:?}");
+    }
+    Ok(port)
 }
 
 #[derive(Debug)]
@@ -133,6 +182,13 @@ pub fn list(
     stream.flush().ok();
 
     let header = usbip_proto::recv_op(&mut stream).context("reading devlist reply")?;
+    if header.version != USBIP_VERSION {
+        bail!(
+            "unexpected USB/IP protocol version {:#06x} from {}",
+            header.version,
+            endpoint.display()
+        );
+    }
     if header.code != OP_REP_DEVLIST {
         bail!("unexpected reply code {:#06x}", header.code);
     }
@@ -162,6 +218,13 @@ pub fn import(
     stream.flush().ok();
 
     let header = usbip_proto::recv_op(&mut stream).context("reading import reply")?;
+    if header.version != USBIP_VERSION {
+        bail!(
+            "unexpected USB/IP protocol version {:#06x} from {}",
+            header.version,
+            endpoint.display()
+        );
+    }
     if header.code != OP_REP_IMPORT {
         bail!("unexpected reply code {:#06x}", header.code);
     }
@@ -334,6 +397,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resolve_timeout_returns_local_address() {
+        let endpoint = Endpoint::parse("127.0.0.1:3240").unwrap();
+        let addr = endpoint
+            .resolve_one_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(addr.port(), 3240);
+        assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
     fn endpoint_parsing() {
         assert_eq!(
             Endpoint::parse("vps.example.com").unwrap(),
@@ -358,6 +431,11 @@ mod tests {
         );
         assert_eq!(Endpoint::parse("[fd00::1]").unwrap().port, 3240);
         assert!(Endpoint::parse("host:notaport").is_err());
+        assert!(Endpoint::parse("host:0").is_err());
+        assert!(Endpoint::parse("[::1]:0").is_err());
+        assert!(Endpoint::parse("[not:ipv6]:3240").is_err());
+        assert!(Endpoint::parse("fd00::1").is_ok());
+        assert!(Endpoint::parse("fd00::1:zz").is_err());
         assert!(Endpoint::parse("").is_err());
         assert_eq!(
             Endpoint::parse("[fd00::1]:3240").unwrap().display(),

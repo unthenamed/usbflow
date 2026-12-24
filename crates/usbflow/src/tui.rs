@@ -34,7 +34,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::client::Endpoint;
-use crate::config::DEFAULT_MIN_TOKEN_LEN;
+use crate::config::{parse_toml, DEFAULT_MIN_TOKEN_LEN};
 use crate::control::PortState;
 use crate::peer_config::PeerConfig;
 
@@ -91,8 +91,7 @@ pub fn web_url_from_config(path: &Path, default_url: &str) -> Result<String> {
     }
     let raw = fs::read_to_string(path)
         .with_context(|| format!("cannot read config {}", path.display()))?;
-    let parsed: WebOnly =
-        toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
+    let parsed: WebOnly = parse_toml(&raw, path)?;
     Ok(parsed
         .web_listen
         .as_deref()
@@ -783,6 +782,10 @@ struct ConfigEditor {
     dirty: bool,
     warning: Option<String>,
     selection: usize,
+    /// The file exists but could not be parsed/read. Saving would clobber it,
+    /// so the first `s` only asks for an explicit second confirmation.
+    load_failed: bool,
+    confirm_overwrite: bool,
 }
 
 impl ConfigEditor {
@@ -795,6 +798,8 @@ impl ConfigEditor {
                 dirty: false,
                 warning: None,
                 selection: 0,
+                load_failed: false,
+                confirm_overwrite: false,
             };
         }
         match PeerConfig::load_unchecked(&path) {
@@ -805,30 +810,44 @@ impl ConfigEditor {
                 dirty: false,
                 warning: None,
                 selection: 0,
+                load_failed: false,
+                confirm_overwrite: false,
             },
             Err(err) => Self {
                 path,
                 draft: PeerConfig::default(),
-                exists: false,
+                exists: true,
                 dirty: false,
                 warning: Some(format!("config tidak bisa dibaca: {err:#}")),
                 selection: 0,
+                load_failed: true,
+                confirm_overwrite: false,
             },
         }
     }
 
     fn save(&mut self) -> Result<(), String> {
+        if self.load_failed && !self.confirm_overwrite {
+            self.confirm_overwrite = true;
+            return Err(
+                "config yang ada tidak bisa dibaca; tekan s sekali lagi untuk menimpa".to_string(),
+            );
+        }
+        self.confirm_overwrite = false;
         self.draft
             .save(&self.path)
             .map_err(|err| format!("{err:#}"))?;
         self.exists = true;
         self.dirty = false;
         self.warning = None;
+        self.load_failed = false;
         Ok(())
     }
 
     fn status(&self) -> &'static str {
-        if self.dirty {
+        if self.load_failed {
+            "gagal dibaca"
+        } else if self.dirty {
             "belum disimpan"
         } else if !self.exists {
             "belum ada file"
@@ -1094,6 +1113,7 @@ impl App {
             InputTarget::Config(field) => match field.apply(&mut self.editor.draft, &input.value) {
                 Ok(()) => {
                     self.editor.dirty = true;
+                    self.editor.confirm_overwrite = false;
                     self.set_flash(
                         format!("{} diperbarui (tekan s untuk simpan)", field.label()),
                         false,
@@ -1136,6 +1156,7 @@ impl App {
                 if field.is_bool() {
                     if field.toggle(&mut self.editor.draft) {
                         self.editor.dirty = true;
+                        self.editor.confirm_overwrite = false;
                         let value = field.display(&self.editor.draft);
                         self.set_flash(
                             format!("{}: {value} (tekan s untuk simpan)", field.label()),
@@ -2718,6 +2739,23 @@ mod tests {
             Some(token_path.as_path())
         );
         assert_eq!(loaded.auth.min_token_len, 24);
+    }
+
+    #[test]
+    fn config_editor_refuses_to_overwrite_unreadable_config_without_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peer.toml");
+        fs::write(&path, "not = [valid toml\n").unwrap();
+        let mut editor = ConfigEditor::load(path.clone());
+        assert!(editor.exists);
+        assert!(editor.load_failed);
+        assert_eq!(editor.status(), "gagal dibaca");
+        let err = editor.save().unwrap_err();
+        assert!(err.contains("tekan s sekali lagi"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not = [valid toml\n");
+        editor.save().unwrap();
+        assert!(!editor.load_failed);
+        assert!(PeerConfig::load_unchecked(&path).is_ok());
     }
 
     #[test]

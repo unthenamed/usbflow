@@ -14,6 +14,7 @@
 //!   echo "del <busid>" > .../usbip-host/match_busid
 //!   echo "<busid>" > .../usbip-host/rebind   (reprobe normal drivers)
 
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,14 @@ pub struct BindInfo {
     pub already_bound: bool,
 }
 
+/// Serializes all bind/unbind/arm/disarm sysfs transitions across the
+/// port manager and the USB/IP server in this process.
+static EXPORT_OPS_LOCK: Mutex<()> = Mutex::new(());
+
+fn export_lock() -> std::sync::MutexGuard<'static, ()> {
+    EXPORT_OPS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn match_attr(sysfs: &Sysfs) -> std::path::PathBuf {
     sysfs.usbip_host_dir().join("match_busid")
 }
@@ -39,6 +48,7 @@ fn match_attr(sysfs: &Sysfs) -> std::path::PathBuf {
 /// is empty. The kernel keeps this entry until `disarm`, so a device that
 /// appears later can be claimed without waiting for a udev-triggered bind.
 pub fn arm(sysfs: &Sysfs, busid: &str) -> Result<()> {
+    let _guard = export_lock();
     if !is_safe_busid(busid) {
         bail!("invalid busid {busid:?}");
     }
@@ -55,6 +65,7 @@ pub fn arm(sysfs: &Sysfs, busid: &str) -> Result<()> {
 /// that moves it to `REMOV` while the device is still claimed and a later
 /// unbind hits `BUG()` in `stub_disconnect()`.
 pub fn disarm(sysfs: &Sysfs, busid: &str) -> Result<()> {
+    let _guard = export_lock();
     if !is_safe_busid(busid) {
         bail!("invalid busid {busid:?}");
     }
@@ -90,6 +101,7 @@ pub fn is_armed(sysfs: &Sysfs, busid: &str) -> bool {
 
 /// Bind `busid` to `usbip-host`, unbinding its current driver first.
 pub fn bind(sysfs: &Sysfs, busid: &str, allow_modprobe: bool) -> Result<BindInfo> {
+    let _guard = export_lock();
     if !is_safe_busid(busid) {
         bail!("invalid busid {busid:?}");
     }
@@ -97,15 +109,18 @@ pub fn bind(sysfs: &Sysfs, busid: &str, allow_modprobe: bool) -> Result<BindInfo
         .find(busid)?
         .with_context(|| format!("USB device {busid} not found"))?;
 
+    if dev.is_virtual() {
+        bail!("refusing to export virtual device {busid}");
+    }
+    if dev.device.b_device_class == 0x09 {
+        bail!("refusing to export the hub {busid}");
+    }
     if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
         return Ok(BindInfo {
             busid: busid.to_string(),
             original_driver: None,
             already_bound: true,
         });
-    }
-    if dev.device.b_device_class == 0x09 {
-        bail!("refusing to export the hub {busid}");
     }
 
     if !sysfs.usbip_host_dir().is_dir() && !system::ensure_module("usbip-host", allow_modprobe)? {
@@ -222,6 +237,7 @@ pub fn unbind(
     busid: &str,
     _original_driver: Option<&str>,
 ) -> Result<Option<String>> {
+    let _guard = export_lock();
     if !is_safe_busid(busid) {
         bail!("invalid busid {busid:?}");
     }
@@ -229,6 +245,9 @@ pub fn unbind(
         return Ok(None);
     };
 
+    if dev.is_virtual() {
+        bail!("refusing to touch virtual device {busid}");
+    }
     if dev.driver.as_deref() != Some(USBIP_HOST_DRIVER) {
         return Ok(dev.driver);
     }
@@ -288,11 +307,48 @@ pub fn unbind(
 }
 
 /// Best-effort recovery: release usbip-host (if bound), clear the match table
-/// and ask the USB core to probe a driver.
+/// and ask the USB core to probe a driver. Never delete a match entry while
+/// the stub driver still owns the device: the kernel requires `del` only
+/// after unbind (a bound entry becomes REMOV and later unbind hits a BUG).
 fn force_release(sysfs: &Sysfs, busid: &str) {
     let dev = sysfs.find(busid).ok().flatten();
-    if dev.as_ref().map(|d| d.is_exported()).unwrap_or(false) {
+    if let Some(dev) = &dev {
+        if dev.is_virtual() {
+            return;
+        }
+        if dev.driver.as_deref() != Some(USBIP_HOST_DRIVER) {
+            let _ = system::write_sysfs(
+                &sysfs.usbip_host_dir().join("match_busid"),
+                &format!("del {busid}"),
+            );
+            restore_with_probe(sysfs, busid);
+            return;
+        }
+        if dev.usbip_status == Some(SDEV_ST_USED) {
+            let _ = system::write_sysfs(&sysfs.device_dir(busid).join("usbip_sockfd"), "-1");
+            let _ = wait_until(Duration::from_secs(1), || {
+                sysfs
+                    .find(busid)
+                    .ok()
+                    .flatten()
+                    .map(|d| d.usbip_status != Some(SDEV_ST_USED))
+                    .unwrap_or(true)
+            });
+        }
         let _ = system::write_sysfs(&sysfs.usbip_host_dir().join("unbind"), busid);
+        let still_bound = sysfs
+            .find(busid)
+            .ok()
+            .flatten()
+            .map(|d| d.driver.as_deref() == Some(USBIP_HOST_DRIVER))
+            .unwrap_or(false);
+        if still_bound {
+            tracing::warn!(
+                busid,
+                "usbip-host still owns device after recovery unbind; leaving match entry"
+            );
+            return;
+        }
     }
     let _ = system::write_sysfs(
         &sysfs.usbip_host_dir().join("match_busid"),
@@ -348,6 +404,41 @@ mod tests {
         assert_eq!(armed_busids(&sysfs), ["1-1", "1-3"]);
         assert!(is_armed(&sysfs, "1-3"));
         assert!(!is_armed(&sysfs, "1-30"));
+    }
+
+    #[test]
+    fn bind_rejects_virtual_vhci_devices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("vhci_hcd");
+        let dev = root.join("bus/usb/devices/3-1");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("idVendor"), "0627\n").unwrap();
+        std::fs::write(dev.join("idProduct"), "0001\n").unwrap();
+        let sysfs = Sysfs::with_root(&root);
+        let err = bind(&sysfs, "3-1", false).unwrap_err();
+        assert!(format!("{err:#}").contains("virtual"));
+    }
+
+    #[test]
+    fn force_release_never_deletes_match_entry_while_still_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let host = root.join("bus/usb/drivers/usbip-host");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("match_busid"), "1-2 \n").unwrap();
+        std::fs::write(host.join("unbind"), "").unwrap();
+        let dev = root.join("bus/usb/devices/1-2");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("idVendor"), "046d\n").unwrap();
+        std::fs::write(dev.join("idProduct"), "c52b\n").unwrap();
+        let drivers = root.join("bus/usb/drivers");
+        std::os::unix::fs::symlink(&host, dev.join("driver")).unwrap();
+        std::fs::create_dir_all(&drivers).unwrap();
+        let sysfs = Sysfs::with_root(root);
+        force_release(&sysfs, "1-2");
+        // The fake unbind does not change the driver symlink, so the fresh
+        // sysfs check still sees usbip-host and must leave the table alone.
+        assert!(is_armed(&sysfs, "1-2"));
     }
 
     #[test]

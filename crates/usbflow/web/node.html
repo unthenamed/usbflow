@@ -89,8 +89,8 @@
     <div id="clients"></div>
     <div class="row" style="margin-top:12px">
       <input type="text" id="client-input" placeholder="10.8.0.2:3241">
-      <button class="primary" onclick="addClient()">Tambah client</button>
-      <button onclick="refresh()">Segarkan</button>
+      <button class="primary" id="add-client-btn">Tambah client</button>
+      <button id="refresh-btn">Segarkan</button>
     </div>
     <p class="hint">Node akan mendaftar ke client tersebut dan memilih client mana yang
       boleh memakai port. Persetujuan akhir tetap di sisi client.</p>
@@ -127,14 +127,14 @@ function renderPorts(ports) {
   }
   const rows = ports.map((p) => {
     const d = p.device;
-    const name = d ? (d.product || '(tanpa nama)') : '<span class="muted">kosong</span>';
+    const name = d ? esc(d.product || '(tanpa nama)') : '<span class="muted">kosong</span>';
     const vidpid = d ? `${d.vid_pid}` : '—';
     const speed = d ? d.speed : '—';
     const tipe = d && d.interfaces ? `${d.interfaces} iface` : '—';
     const dis = p.is_hub ? 'disabled' : '';
     return `<tr>
       <td><input type="checkbox" ${p.enabled ? 'checked' : ''} ${dis}
-           onchange="togglePort('${esc(p.busid)}', this.checked)"></td>
+           data-action="toggle-port" data-busid="${esc(p.busid)}"></td>
       <td class="mono">${esc(p.busid)}</td>
       <td>${name}<div class="muted">${esc(vidpid)} · ${esc(speed)} · ${esc(tipe)}</div>
           ${p.error ? `<div class="err">${esc(p.error)}</div>` : ''}</td>
@@ -163,7 +163,7 @@ function renderClients(clients) {
     return `<tr>
       <td class="mono">${esc(c.endpoint)}</td>
       <td>${badge(label, cls)} ${c.message ? `<span class="muted">${esc(c.message)}</span>` : ''}</td>
-      <td><button class="danger" onclick="removeClient('${esc(c.endpoint)}')">Hapus</button></td>
+      <td><button class="danger" data-action="remove-client" data-endpoint="${esc(c.endpoint)}">Hapus</button></td>
     </tr>`;
   }).join('');
   $('clients').innerHTML = `<table>
@@ -220,6 +220,18 @@ function removeClient(endpoint) {
   post('/api/clients', { action: 'remove', endpoint });
 }
 
+document.getElementById('refresh-btn').addEventListener('click', refresh);
+document.getElementById('add-client-btn').addEventListener('click', addClient);
+document.addEventListener('change', (ev) => {
+  const el = ev.target;
+  if (!el || !el.dataset) return;
+  if (el.dataset.action === 'toggle-port') togglePort(el.dataset.busid, el.checked);
+});
+document.addEventListener('click', (ev) => {
+  const el = ev.target.closest ? ev.target.closest('[data-action]') : null;
+  if (!el) return;
+  if (el.dataset.action === 'remove-client') removeClient(el.dataset.endpoint);
+});
 refresh();
 setInterval(refresh, 1000);
 </script>

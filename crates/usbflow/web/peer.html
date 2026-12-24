@@ -79,9 +79,9 @@
   <h1>usbflow <span class="sub">peer</span></h1>
   <span class="sub" id="peer-sub">memuat…</span>
   <div class="switch">
-    <label><input type="checkbox" id="auto-approve" onchange="toggleAuto(this.checked)">
+    <label><input type="checkbox" id="auto-approve">
       auto-approve peer bertoken valid</label>
-    <button onclick="refresh()">Segarkan</button>
+    <button id="refresh-btn">Segarkan</button>
   </div>
 </header>
 <main>
@@ -106,7 +106,7 @@
     <div id="links"></div>
     <div class="row" style="margin-top:12px">
       <input type="text" id="peer-input" placeholder="10.8.0.2:3241">
-      <button class="primary" onclick="addLink()">Tambah peer tujuan</button>
+      <button class="primary" id="add-link-btn">Tambah peer tujuan</button>
     </div>
     <p class="hint">Peer ini akan mendial endpoint kontrol peer tujuan dan menerbitkan port lokal.
       Daftarkan endpoint peer ini di sisi sebaliknya agar kedua arah saling mengirim.
@@ -151,14 +151,14 @@ function renderLocalPorts(ports) {
   }
   const rows = ports.map((p) => {
     const d = p.device;
-    const name = d ? (d.product || '(tanpa nama)') : '<span class="muted">kosong</span>';
+    const name = d ? esc(d.product || '(tanpa nama)') : '<span class="muted">kosong</span>';
     const vidpid = d ? d.vid_pid : '—';
     const speed = d ? d.speed : '—';
     const tipe = d && d.interfaces ? `${d.interfaces} iface` : '—';
     const dis = p.is_hub ? 'disabled' : '';
     return `<tr>
       <td><input type="checkbox" ${p.enabled ? 'checked' : ''} ${dis}
-           onchange="toggleLocalPort('${esc(p.busid)}', this.checked)"></td>
+           data-action="toggle-local" data-busid="${esc(p.busid)}"></td>
       <td class="mono">${esc(p.busid)}</td>
       <td>${name}<div class="muted">${esc(vidpid)} · ${esc(speed)} · ${esc(tipe)}</div>
           ${p.error ? `<div class="err">${esc(p.error)}</div>` : ''}</td>
@@ -187,7 +187,7 @@ function renderLinks(links) {
     return `<tr>
       <td class="mono">${esc(c.endpoint)}</td>
       <td>${badge(label, cls)} ${c.message ? `<span class="muted">${esc(c.message)}</span>` : ''}</td>
-      <td><button class="danger" onclick="removeLink('${esc(c.endpoint)}')">Hapus</button></td>
+      <td><button class="danger" data-action="remove-link" data-endpoint="${esc(c.endpoint)}">Hapus</button></td>
     </tr>`;
   }).join('');
   $('links').innerHTML = `<table>
@@ -218,7 +218,7 @@ function attachmentCell(p) {
   const a = p.attachment;
   if (!a) return '<span class="muted">—</span>';
   const cls = a.status === 'attached' ? 'ok' : a.status === 'error' ? 'bad' : 'warn';
-  return `${badge('vhci ' + a.vhci_port, cls)}
+  return `${badge('vhci ' + esc(a.vhci_port), cls)}
     <div class="muted">${esc(a.status || '')}${a.error ? ' · ' + esc(a.error) : ''}</div>`;
 }
 
@@ -226,11 +226,11 @@ function renderRemoteNode(n) {
   const canUse = n.status === 'approved' && n.enabled;
   const rows = n.ports.map((p) => {
     const d = p.device;
-    const name = d ? (d.product || '(tanpa nama)') : '<span class="muted">kosong</span>';
+    const name = d ? esc(d.product || '(tanpa nama)') : '<span class="muted">kosong</span>';
     const meta = d ? `${esc(d.vid_pid)} · ${esc(d.speed)} · ${esc(d.interfaces)} iface` : '—';
     return `<tr>
       <td><input type="checkbox" ${p.client_enabled ? 'checked' : ''} ${canUse ? '' : 'disabled'}
-           onchange="toggleRemotePort('${esc(n.node_id)}','${esc(p.busid)}',this.checked)"></td>
+           data-action="toggle-remote" data-node-id="${esc(n.node_id)}" data-busid="${esc(p.busid)}"></td>
       <td class="mono">${esc(p.busid)}</td>
       <td>${name}<div class="muted">${meta}</div>
           ${p.error ? `<div class="err">${esc(p.error)}</div>` : ''}</td>
@@ -239,12 +239,13 @@ function renderRemoteNode(n) {
     </tr>`;
   }).join('');
 
+  const nodeAttr = esc(n.node_id);
   const pendingButtons = n.status === 'pending'
-    ? `<button class="primary" onclick="nodeAction('${esc(n.node_id)}','approve')">Setujui</button>
-       <button class="danger" onclick="nodeAction('${esc(n.node_id)}','reject')">Tolak</button>`
-    : `<button onclick="nodeAction('${esc(n.node_id)}','${n.enabled ? 'disable' : 'enable'}')">
+    ? `<button class="primary" data-action="node-action" data-node-id="${nodeAttr}" data-op="approve">Setujui</button>
+       <button class="danger" data-action="node-action" data-node-id="${nodeAttr}" data-op="reject">Tolak</button>`
+    : `<button data-action="node-action" data-node-id="${nodeAttr}" data-op="${n.enabled ? 'disable' : 'enable'}">
          ${n.enabled ? 'Nonaktifkan peer' : 'Aktifkan peer'}</button>
-       <button class="danger" onclick="nodeAction('${esc(n.node_id)}','detach')">Detach semua</button>`;
+       <button class="danger" data-action="node-action" data-node-id="${nodeAttr}" data-op="detach">Detach semua</button>`;
 
   return `<div class="node">
     <div class="node-head">
@@ -252,7 +253,7 @@ function renderRemoteNode(n) {
         <strong>${esc(n.name)}</strong>
         <span class="muted">${esc(n.node_id)}</span>
         ${nodeStatus(n)}
-        <span class="muted">${n.connected ? esc(n.peer) : 'terakhir ' + n.last_seen_secs + 's lalu'}</span>
+        <span class="muted">${n.connected ? esc(n.peer) : 'terakhir ' + esc(n.last_seen_secs) + 's lalu'}</span>
       </div>
       <div class="row">${pendingButtons}</div>
     </div>
@@ -332,6 +333,26 @@ function toggleAuto(enabled) {
   post('/receive/api/settings', { auto_approve: enabled });
 }
 
+document.getElementById('auto-approve').addEventListener('change', (ev) => {
+  toggleAuto(ev.target.checked);
+});
+document.getElementById('refresh-btn').addEventListener('click', refresh);
+document.getElementById('add-link-btn').addEventListener('click', addLink);
+document.addEventListener('change', (ev) => {
+  const el = ev.target;
+  if (!el || !el.dataset) return;
+  if (el.dataset.action === 'toggle-local') toggleLocalPort(el.dataset.busid, el.checked);
+  if (el.dataset.action === 'toggle-remote') {
+    toggleRemotePort(el.dataset.nodeId, el.dataset.busid, el.checked);
+  }
+});
+document.addEventListener('click', (ev) => {
+  const el = ev.target.closest ? ev.target.closest('[data-action]') : null;
+  if (!el) return;
+  const action = el.dataset.action;
+  if (action === 'remove-link') removeLink(el.dataset.endpoint);
+  if (action === 'node-action') nodeAction(el.dataset.nodeId, el.dataset.op);
+});
 refresh();
 setInterval(refresh, 1000);
 </script>

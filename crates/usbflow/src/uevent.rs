@@ -9,6 +9,7 @@ use std::mem::size_of;
 use std::os::fd::RawFd;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
@@ -22,7 +23,12 @@ pub fn spawn(tx: mpsc::Sender<()>) -> Result<()> {
             let mut buf = [0u8; 16 * 1024];
             loop {
                 let n = unsafe {
-                    libc::recv(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len(), 0)
+                    libc::recv(
+                        fd,
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                        libc::MSG_TRUNC,
+                    )
                 };
                 if n < 0 {
                     let err = io::Error::last_os_error();
@@ -32,7 +38,18 @@ pub fn spawn(tx: mpsc::Sender<()>) -> Result<()> {
                     tracing::warn!(error = %err, "uevent listener stopped");
                     break;
                 }
-                let msg = String::from_utf8_lossy(&buf[..n as usize]);
+                if n == 0 {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                let len = n as usize;
+                if len > buf.len() {
+                    // Truncated datagram: trigger a full rescan rather than
+                    // parsing a partial message that may miss SUBSYSTEM=usb.
+                    let _ = tx.send(());
+                    continue;
+                }
+                let msg = String::from_utf8_lossy(&buf[..len]);
                 if relevant(&msg) && tx.send(()).is_err() {
                     break;
                 }

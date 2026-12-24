@@ -27,6 +27,7 @@ use crate::system;
 use crate::web::{self, Request, Response};
 
 const ATTACH_TICK: Duration = Duration::from_millis(100);
+const MAX_NODE_CONNECTIONS: usize = 64;
 /// Keep an emptied port's vhci device briefly; a mode switch can re-use the
 /// same busid within a few hundred milliseconds.
 const ABSENT_GRACE: Duration = Duration::from_millis(300);
@@ -41,6 +42,15 @@ fn port_ready(port: &PortState, own_attached: bool) -> bool {
         && port.exported
         && (!port.in_use || own_attached)
         && port.device.is_some()
+}
+
+fn apply_config_auto_approve(state: &mut ClientState, configured: bool) -> bool {
+    if state.config_auto_approve == Some(configured) {
+        return false;
+    }
+    state.auto_approve = None;
+    state.config_auto_approve = Some(configured);
+    true
 }
 
 struct NodeLink {
@@ -178,7 +188,14 @@ impl ClientDaemon {
             anyhow::bail!("usbflow must run as root to attach devices to vhci-hcd");
         }
         let token = cfg.token()?;
-        let state: ClientState = load_or_default(&cfg.state_file)?;
+        let mut state: ClientState = load_or_default(&cfg.state_file)?;
+        // Config is authoritative when it changes: clear the dashboard
+        // override so the edited `peer.toml` value takes effect on restart.
+        if apply_config_auto_approve(&mut state, cfg.auto_approve) {
+            if let Err(err) = save(&cfg.state_file, &state) {
+                tracing::warn!(error = %err, "cannot persist applied config default");
+            }
+        }
         Ok(Arc::new(Self {
             token,
             state: Mutex::new(state),
@@ -248,10 +265,16 @@ impl ClientDaemon {
                 })?
         };
 
-        let mut workers = Vec::new();
+        let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
         while !self.shutdown.load(Ordering::Relaxed) {
+            workers.retain(|handle| !handle.is_finished());
             match listener.accept() {
                 Ok((stream, peer)) => {
+                    if workers.len() >= MAX_NODE_CONNECTIONS {
+                        tracing::warn!(%peer, "control connection limit reached");
+                        drop(stream);
+                        continue;
+                    }
                     let this = Arc::clone(&self);
                     match thread::Builder::new()
                         .name(format!("usbflow-node-{peer}"))
@@ -269,7 +292,6 @@ impl ClientDaemon {
                     thread::sleep(Duration::from_millis(200));
                 }
             }
-            workers.retain(|handle| !handle.is_finished());
         }
 
         tracing::info!("stopping client; detaching devices");
@@ -306,6 +328,7 @@ impl ClientDaemon {
             }
         };
         let mut detached = 0u32;
+        let mut retained: BTreeMap<String, AttachmentRecord> = BTreeMap::new();
         for (key, record) in &records {
             let Some(port) = ports.iter().find(|port| port.port == record.vhci_port) else {
                 continue;
@@ -323,23 +346,27 @@ impl ClientDaemon {
                         port = record.vhci_port,
                         "recorded vhci port now belongs to another device; leaving it alone"
                     );
+                    retained.insert(key.clone(), record.clone());
                     continue;
                 }
             }
             match crate::client::detach(port.port, &self.sys_root, self.cfg.modprobe) {
                 Ok(()) => detached += 1,
-                Err(err) => tracing::warn!(
-                    %key,
-                    port = port.port,
-                    status = port.status_name(),
-                    error = %err,
-                    "cannot detach stale vhci port"
-                ),
+                Err(err) => {
+                    tracing::warn!(
+                        %key,
+                        port = port.port,
+                        status = port.status_name(),
+                        error = %err,
+                        "cannot detach stale vhci port"
+                    );
+                    retained.insert(key.clone(), record.clone());
+                }
             }
         }
         {
             let mut state = self.state();
-            state.attachments.clear();
+            state.attachments = retained;
         }
         if let Err(err) = self.save_state() {
             tracing::warn!(error = %err, "cannot save client state after startup cleanup");
@@ -365,8 +392,10 @@ impl ClientDaemon {
     }
 
     fn save_state(&self) -> Result<()> {
-        let snapshot = self.state().clone();
-        save(&self.cfg.state_file, &snapshot)
+        // Hold the state lock across the atomic write so concurrent saves
+        // cannot reorder an older snapshot over a newer one.
+        let state = self.state();
+        save(&self.cfg.state_file, &*state)
     }
 
     fn remember_attachment(&self, key: &str, slot: &Slot) {
@@ -1461,6 +1490,20 @@ mod tests {
     fn a_busy_port_is_only_attachable_when_we_own_it() {
         assert!(!port_ready(&port(true, true, false), false));
         assert!(port_ready(&port(true, true, false), true));
+    }
+
+    #[test]
+    fn config_change_clears_runtime_auto_approve_override() {
+        let mut state = ClientState {
+            auto_approve: Some(false),
+            config_auto_approve: Some(true),
+            ..ClientState::default()
+        };
+        assert!(!apply_config_auto_approve(&mut state, true));
+        assert_eq!(state.auto_approve, Some(false));
+        assert!(apply_config_auto_approve(&mut state, false));
+        assert_eq!(state.auto_approve, None);
+        assert_eq!(state.config_auto_approve, Some(false));
     }
 
     #[test]

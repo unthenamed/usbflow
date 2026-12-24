@@ -8,9 +8,7 @@
 //!   vhci ports currently belong to which remote device.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,13 +16,20 @@ use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::system;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeState {
     #[serde(default)]
     pub enabled_ports: BTreeSet<String>,
+    /// All peer control endpoints (config-derived plus dashboard additions).
     #[serde(default)]
     pub clients: Vec<String>,
+    /// Endpoints that last came from `peer.toml`; lets a restart apply
+    /// added/removed config peers without discarding dashboard additions.
+    #[serde(default)]
+    pub config_clients: Vec<String>,
 }
 
 /// Identity of a vhci attachment owned by the daemon. Persisted so a restart
@@ -48,6 +53,10 @@ pub struct ClientState {
     /// Overrides the config default once the user toggles it in the UI.
     #[serde(default)]
     pub auto_approve: Option<bool>,
+    /// Config value last applied. A changed `peer.toml` clears the runtime
+    /// override so edits apply after restart; an unchanged config keeps it.
+    #[serde(default)]
+    pub config_auto_approve: Option<bool>,
     #[serde(default)]
     pub approved: BTreeSet<String>,
     #[serde(default)]
@@ -107,23 +116,8 @@ where
 }
 
 pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
     let body = serde_json::to_vec_pretty(value)?;
-    let tmp = path.with_extension("json.tmp");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("cannot write {}", tmp.display()))?;
-    file.write_all(&body)?;
-    file.sync_all().ok();
-    fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
-    Ok(())
+    system::write_file_atomic(path, &body, 0o600)
 }
 
 #[cfg(test)]

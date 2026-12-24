@@ -115,21 +115,12 @@ impl NodeDaemon {
             .parse::<SocketAddr>()
             .context("invalid usbip_listen")?
             .port();
-        let state_existed = cfg.state_file.exists();
         let ports = Arc::new(PortManager::new(
             Sysfs::new(),
             cfg.state_file.clone(),
             cfg.modprobe,
         )?);
-        if !state_existed && !cfg.clients.is_empty() {
-            let normalized: Vec<String> = cfg
-                .clients
-                .iter()
-                .filter_map(|client| Endpoint::parse(client).ok())
-                .map(|endpoint| endpoint.display())
-                .collect();
-            ports.set_clients(normalized)?;
-        }
+        ports.apply_config_clients(cfg.clients.clone())?;
 
         Ok(Arc::new(Self {
             node_id: cfg.node_id(),
@@ -362,14 +353,19 @@ impl NodeDaemon {
     }
 
     fn run_link_once(&self, endpoint: &Endpoint, stop: &AtomicBool) -> Result<()> {
-        let addr = endpoint
-            .resolve_one()
-            .with_context(|| format!("cannot resolve {}", endpoint.display()))?;
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        let io_timeout = Duration::from_secs(self.cfg.handshake_timeout_secs);
+        let resolve_timeout = io_timeout.min(Duration::from_secs(5));
+        let addr = endpoint.resolve_one_timeout(resolve_timeout)?;
+        let mut stream = TcpStream::connect_timeout(&addr, resolve_timeout)
             .with_context(|| format!("cannot connect to {}", endpoint.display()))?;
         stream.set_nodelay(true).ok();
+        let timeout = io_timeout;
+        stream.set_read_timeout(Some(timeout)).ok();
+        stream.set_write_timeout(Some(timeout)).ok();
         auth::client_authenticate(&mut stream, &self.token)
             .with_context(|| format!("client {} rejected authentication", endpoint.display()))?;
+        stream.set_read_timeout(None).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
         let mut js = JsonStream::new(stream);
 
         let hello = NodeMsg::Hello {
@@ -391,6 +387,7 @@ impl NodeDaemon {
         let mut last_version = 0u64;
         let mut last_ping = Instant::now();
         let mut last_rx = Instant::now();
+        let mut approved = false;
         loop {
             if self.shutdown.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
                 return Ok(());
@@ -413,7 +410,11 @@ impl NodeDaemon {
                 last_rx = Instant::now();
             }
             match received {
-                Ok(Some(ClientMsg::Welcome { approved, message })) => {
+                Ok(Some(ClientMsg::Welcome {
+                    approved: now_approved,
+                    message,
+                })) => {
+                    approved = now_approved;
                     if approved {
                         self.set_link(&endpoint.display(), "approved", None, true);
                     } else if message
@@ -427,7 +428,12 @@ impl NodeDaemon {
                     }
                 }
                 Ok(Some(ClientMsg::SetPort { busid, enabled })) => {
-                    if let Err(err) = self.ports.set_enabled(&busid, enabled) {
+                    if !approved {
+                        tracing::warn!(
+                            %busid,
+                            "ignoring port change from an unapproved client"
+                        );
+                    } else if let Err(err) = self.ports.set_enabled(&busid, enabled) {
                         tracing::warn!(%busid, error = %err, "client requested invalid port change");
                     } else {
                         self.version.fetch_add(1, Ordering::Relaxed);

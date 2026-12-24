@@ -5,7 +5,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::patterns::Acl;
@@ -13,6 +13,50 @@ use crate::patterns::Acl;
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/usbflow/usbflowd.toml";
 pub const DEFAULT_PORT: u16 = 3240;
 pub const DEFAULT_MIN_TOKEN_LEN: usize = 16;
+
+/// Parse TOML without echoing the offending source line (which could contain
+/// `auth.token`) into logs or API errors.
+pub fn parse_toml<T: serde::de::DeserializeOwned>(raw: &str, path: &Path) -> Result<T> {
+    toml::from_str(raw).map_err(|err| {
+        let location = err
+            .span()
+            .map(|span| {
+                let start = span.start.min(raw.len());
+                let line = raw.as_bytes()[..start]
+                    .iter()
+                    .filter(|byte| **byte == b'\n')
+                    .count()
+                    + 1;
+                format!(" at line {line}")
+            })
+            .unwrap_or_default();
+        anyhow!(
+            "invalid TOML in {}{}: {}",
+            path.display(),
+            location,
+            err.message()
+        )
+    })
+}
+
+/// Reject tokens that cannot be represented safely in the line-based auth
+/// preamble. Leading/trailing whitespace is stripped by the caller.
+pub fn validate_token_chars(token: &str) -> Result<()> {
+    if token.len() > crate::auth::MAX_TOKEN_LEN {
+        bail!(
+            "auth token is too long ({} > {} bytes)",
+            token.len(),
+            crate::auth::MAX_TOKEN_LEN
+        );
+    }
+    if token
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        bail!("auth token must not contain whitespace or control characters");
+    }
+    Ok(())
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,8 +204,7 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
-        let cfg: Config =
-            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
+        let cfg: Config = parse_toml(&raw, path)?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -185,17 +228,21 @@ impl Config {
         if self.session_poll_secs == 0 {
             bail!("`session_poll_secs` must be greater than zero");
         }
+        if self.auth.min_token_len < DEFAULT_MIN_TOKEN_LEN {
+            bail!("auth.min_token_len must be at least {DEFAULT_MIN_TOKEN_LEN}");
+        }
 
         let token = self.auth.resolved_token()?;
         if self.auth.required && token.is_none() {
             bail!("`auth.required = true` but no token/token_file is configured");
         }
         if let Some(token) = token {
-            if token.len() < self.auth.min_token_len {
+            let min = DEFAULT_MIN_TOKEN_LEN.max(self.auth.min_token_len);
+            if token.len() < min {
                 bail!(
                     "auth token is too short ({} < {} bytes); use `openssl rand -hex 32`",
                     token.len(),
-                    self.auth.min_token_len
+                    min
                 );
             }
         }
@@ -237,6 +284,7 @@ impl AuthConfig {
                 if token.is_empty() {
                     bail!("`auth.token` is empty");
                 }
+                validate_token_chars(token)?;
                 Ok(Some(token.to_string()))
             }
             (None, Some(path)) => {
@@ -246,6 +294,7 @@ impl AuthConfig {
                 if token.is_empty() {
                     bail!("token file {} is empty", path.display());
                 }
+                validate_token_chars(token)?;
                 Ok(Some(token.to_string()))
             }
             (None, None) => Ok(None),
@@ -330,6 +379,32 @@ mod tests {
         assert!(cfg.allows_device("1-2", "046d:c52b"));
         assert!(cfg.allows_device("2-1", "1234:5678"));
         assert!(!cfg.allows_device("1-2", "1234:5678"));
+    }
+
+    #[test]
+    fn token_with_whitespace_or_weak_min_len_is_rejected() {
+        let mut cfg = base();
+        cfg.auth.required = true;
+        cfg.auth.token = Some("0123456789abcdef with space".into());
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = base();
+        cfg.auth.required = true;
+        cfg.auth.min_token_len = 0;
+        cfg.auth.token = Some("0123456789abcdef".into());
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn toml_error_does_not_leak_source_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let raw = "auth = { token = \"0123456789abcdef0123456789abcdef\" } broken\n";
+        fs::write(&path, raw).unwrap();
+        let err = Config::load(&path).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(!text.contains("0123456789abcdef0123456789abcdef"));
+        assert!(text.contains("invalid TOML"));
     }
 
     #[test]

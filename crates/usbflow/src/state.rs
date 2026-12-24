@@ -5,14 +5,14 @@
 //! cleared on reboot; the daemon re-binds what is still valid on startup.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::system;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportRecord {
@@ -84,23 +84,8 @@ impl StateStore {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create {}", parent.display()))?;
-        }
         let body = serde_json::to_vec_pretty(&self.data)?;
-        let tmp = path.with_extension("json.tmp");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("cannot write {}", tmp.display()))?;
-        file.write_all(&body)?;
-        file.sync_all().ok();
-        fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
-        Ok(())
+        system::write_file_atomic(path, &body, 0o600)
     }
 }
 

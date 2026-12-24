@@ -97,6 +97,51 @@ impl PortManager {
         self.lock().state.clients.clone()
     }
 
+    /// Apply the configured peer list on startup while preserving peers
+    /// added from the dashboard. Endpoints that came from the previous config
+    /// are replaced, so adding/removing `peers` in `peer.toml` takes effect
+    /// after restart. Dashboard removals of configured peers are re-applied by
+    /// the config on the next start (config remains authoritative).
+    pub fn apply_config_clients(&self, configured: Vec<String>) -> Result<()> {
+        let mut new_config: Vec<String> = Vec::new();
+        for client in &configured {
+            if let Ok(endpoint) = crate::client::Endpoint::parse(client) {
+                let display = endpoint.display();
+                if !new_config.contains(&display) {
+                    new_config.push(display);
+                }
+            }
+        }
+        let mut dirty = false;
+        {
+            let mut inner = self.lock();
+            let old_config: BTreeSet<String> = inner.state.config_clients.iter().cloned().collect();
+            let runtime: Vec<String> = inner
+                .state
+                .clients
+                .iter()
+                .filter(|client| !old_config.contains(*client))
+                .cloned()
+                .collect();
+            let mut merged = new_config.clone();
+            for client in runtime {
+                if !merged.contains(&client) {
+                    merged.push(client);
+                }
+            }
+            if inner.state.clients != merged || inner.state.config_clients != new_config {
+                inner.state.clients = merged;
+                inner.state.config_clients = new_config;
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.save()?;
+            self.bump();
+        }
+        Ok(())
+    }
+
     pub fn set_clients(&self, clients: Vec<String>) -> Result<()> {
         let mut dirty = false;
         {
@@ -149,8 +194,10 @@ impl PortManager {
     }
 
     fn save(&self) -> Result<()> {
-        let state = self.lock().state.clone();
-        save(&self.state_path, &state)
+        // Keep the state lock across the atomic write so concurrent saves
+        // cannot reorder an older snapshot over a newer one.
+        let inner = self.lock();
+        save(&self.state_path, &inner.state)
     }
 
     /// Arm everything that was enabled in the previous run.
@@ -604,6 +651,23 @@ mod tests {
         assert!(claim_retry_delay(1) < BIND_RETRY);
         assert!(claim_retry_delay(3) < BIND_RETRY);
         assert_eq!(claim_retry_delay(6), BIND_RETRY);
+    }
+
+    #[test]
+    fn config_peers_apply_without_losing_runtime_additions() {
+        let root = tempfile::tempdir().unwrap();
+        let state_path = root.path().join("local.json");
+        let manager = PortManager::new(Sysfs::with_root(root.path()), state_path, false).unwrap();
+        manager
+            .apply_config_clients(vec!["10.0.0.1:3241".into()])
+            .unwrap();
+        manager.add_client("10.0.0.2:3241").unwrap();
+        assert_eq!(manager.clients(), ["10.0.0.1:3241", "10.0.0.2:3241"]);
+
+        manager
+            .apply_config_clients(vec!["10.0.0.3:3241".into()])
+            .unwrap();
+        assert_eq!(manager.clients(), ["10.0.0.3:3241", "10.0.0.2:3241"]);
     }
 
     #[test]
