@@ -284,6 +284,38 @@ sudo usbflow ports --config /etc/usbflow/peer.toml
 | Device tidak muncul setelah attach | Cek `dmesg`, `usbflow tui` layar Terima, dan `usbip_status`. |
 | Attach sukses tapi device lambat/putus | Latensi/bandwidth; USB/IP tidak cocok untuk isochronous berat di link jauh. |
 | `no free vhci port` | Tambah controller vhci atau kurangi attachment aktif; lihat `vhci/status`. |
+| Port HP Android/ADB terus `present`/`exported` lalu hilang | Lihat [Android ADB (USB debugging)](#android-adb-usb-debugging) di bawah. |
+
+### Android ADB (USB debugging)
+
+Jika port terus-menerus `present`/`exported` lalu hilang saat HP Android dengan
+USB debugging diekspor, ini bukan bug protokol USB/IP atau `vhci-hcd`. Saat
+device sudah dikonfigurasi driver `usb` generik, `usbip-host` melepas driver itu
+lebih dulu; `usb_generic_driver_disconnect()` memanggil
+`usb_set_configuration(udev, -1)` dan gadget ADB/composite Android langsung
+reset atau disconnect. Akibatnya sesi USB/IP putus saat enumerasi dan port
+terlihat hidup-mati.
+
+Pilihan solusi:
+
+- **ADB lewat jaringan (paling sederhana):** biarkan HP terpasang ke laptop dan
+  bagikan ADB server lewat WireGuard, mis. jalankan `adb -a -P 5037 nodaemon
+  server` di laptop lalu arahkan klien di VPS dengan
+  `ADB_SERVER_SOCKET=tcp:10.8.0.3:5037 adb devices` (batasi akses firewall).
+  Alternatifnya aktifkan Wireless Debugging di HP.
+- **USBGuard:** blokir device ADB agar tidak dikonfigurasi driver generik
+  (`block with-interface one-of { ff:42:01 }` diikuti `allow` di
+  `/etc/usbguard/rules.conf`), sehingga `usbip-host` bisa melakukan bind lebih
+  dulu. Jalur ini memerlukan otorisasi device setelah bind berhasil.
+  **Catatan:** `usbflow` saat ini belum memanggil `usbguard allow-device` /
+  menulis `authorized=1`; tanpa langkah itu device tetap `unauthorized`.
+- **Patch kernel `usbip-host`:** tambahkan callback `.match` pada
+  `struct usb_device_driver stub_driver` yang memakai tabel `match_busid`.
+  Dengan begitu `usbip-host` mengambil alih device pada enumerasi pertama
+  sebelum driver generik mengonfigurasinya. Patch perlu dibangun ulang untuk
+  kernel yang dipakai dan biasanya belum ditandatangani.
+- **Mode non-ADB:** MTP atau mode USB lain umumnya tidak memicu reset karena
+  tidak ada gadget debugging yang bereaksi terhadap unconfigure.
 
 Log daemon:
 
