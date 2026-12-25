@@ -7,7 +7,7 @@
   ![Rust](https://img.shields.io/badge/Rust-1.75%2B-818CF8?style=flat-square&logo=rust&logoColor=white)
   ![Linux](https://img.shields.io/badge/Linux-usbip--host%20%2B%20vhci--hcd-0EA5E9?style=flat-square&logo=linux&logoColor=white)
   ![USB/IP](https://img.shields.io/badge/USB%2FIP-v1.1.1-C084FC?style=flat-square)
-  ![Tests](https://img.shields.io/badge/tests-79%20passing-22C55E?style=flat-square)
+  ![Tests](https://img.shields.io/badge/tests-82%20passing-22C55E?style=flat-square)
 
   <h3>Forward USB device antar mesin Linux secara realtime — seolah dicolok langsung.</h3>
 
@@ -303,12 +303,32 @@ Pilihan solusi:
   server` di laptop lalu arahkan klien di VPS dengan
   `ADB_SERVER_SOCKET=tcp:10.8.0.3:5037 adb devices` (batasi akses firewall).
   Alternatifnya aktifkan Wireless Debugging di HP.
-- **USBGuard:** blokir device ADB agar tidak dikonfigurasi driver generik
-  (`block with-interface one-of { ff:42:01 }` diikuti `allow` di
-  `/etc/usbguard/rules.conf`), sehingga `usbip-host` bisa melakukan bind lebih
-  dulu. Jalur ini memerlukan otorisasi device setelah bind berhasil.
-  **Catatan:** `usbflow` saat ini belum memanggil `usbguard allow-device` /
-  menulis `authorized=1`; tanpa langkah itu device tetap `unauthorized`.
+- **USBGuard (didukung otomatis oleh usbflow):** blokir interface ADB agar
+  device tidak dikonfigurasi driver generik sebelum `usbip-host` melakukan
+  bind. Setelah bind berhasil, usbflow otomatis memanggil
+  `usbguard allow-device via-port "<busid>"`; bila CLI/daemon USBGuard tidak
+  tersedia, usbflow menulis `authorized=1` ke sysfs lalu memverifikasinya.
+  Hanya device pada port yang di-enable di usbflow yang diotorisasi.
+
+  Contoh aturan di `/etc/usbguard/rules.conf` (gabungkan dengan aturan yang
+  sudah ada; jangan menimpa kebijakan yang sedang dipakai):
+
+  ```text
+  block with-interface one-of { ff:42:01 }
+  allow
+  ```
+
+  ```bash
+  sudo apt install usbguard
+  sudo chmod 0600 /etc/usbguard/rules.conf
+  sudo systemctl enable --now usbguard
+  ```
+
+  Urutan aturan penting: aturan `block` harus sebelum `allow`. Untuk HP yang
+  sudah tercolok saat boot, tambahkan `usbcore.authorized_default=0` pada
+  kernel command line agar device tidak sempat dikonfigurasi driver generik
+  sebelum USBGuard dan usbflow siap. Unit `usbflow-peer.service` juga sudah
+  diurutkan setelah `usbguard.service` bila layanan itu aktif.
 - **Patch kernel `usbip-host`:** tambahkan callback `.match` pada
   `struct usb_device_driver stub_driver` yang memakai tabel `match_busid`.
   Dengan begitu `usbip-host` mengambil alih device pada enumerasi pertama

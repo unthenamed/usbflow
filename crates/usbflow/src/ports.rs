@@ -376,6 +376,31 @@ impl PortManager {
                 continue;
             }
             if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
+                if dev.authorized == Some(false) {
+                    let should_try = self
+                        .lock()
+                        .last_bind
+                        .get(&busid)
+                        .map(|at| at.elapsed() >= BIND_RETRY)
+                        .unwrap_or(true);
+                    if should_try {
+                        self.lock().last_bind.insert(busid.clone(), Instant::now());
+                        match export::ensure_authorized(&self.sysfs, &busid) {
+                            Ok(()) => {
+                                self.reset_claim_failures(&busid);
+                                self.clear_error(&busid);
+                                self.bump();
+                            }
+                            Err(err) => {
+                                self.set_error(
+                                    &busid,
+                                    format!("cannot authorize exported device: {err:#}"),
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
                 self.clear_error(&busid);
                 self.reset_claim_failures(&busid);
                 continue;

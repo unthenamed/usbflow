@@ -7,6 +7,7 @@
 //!   echo "<busid>" > /sys/bus/usb/drivers/<current>/unbind
 //!   echo "add <busid>" > /sys/bus/usb/drivers/usbip-host/match_busid
 //!   echo "<busid>" > /sys/bus/usb/drivers/usbip-host/bind
+//!   authorize the device after usbip-host owns it (USBGuard workaround)
 //!
 //! unbind:
 //!   echo "-1" > <device>/usbip_sockfd        (stop an active session)
@@ -14,6 +15,8 @@
 //!   echo "del <busid>" > .../usbip-host/match_busid
 //!   echo "<busid>" > .../usbip-host/rebind   (reprobe normal drivers)
 
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -116,6 +119,8 @@ pub fn bind(sysfs: &Sysfs, busid: &str, allow_modprobe: bool) -> Result<BindInfo
         bail!("refusing to export the hub {busid}");
     }
     if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
+        ensure_authorized_locked(sysfs, busid)
+            .with_context(|| format!("cannot authorize {busid} after binding usbip-host"))?;
         return Ok(BindInfo {
             busid: busid.to_string(),
             original_driver: None,
@@ -222,12 +227,145 @@ pub fn bind(sysfs: &Sysfs, busid: &str, allow_modprobe: bool) -> Result<BindInfo
         );
     }
 
+    if let Err(err) = ensure_authorized_locked(sysfs, busid) {
+        force_release(sysfs, busid);
+        return Err(err)
+            .with_context(|| format!("cannot authorize {busid} after binding usbip-host"));
+    }
+
     tracing::info!(busid, previous_driver = ?original_driver, "device exported");
     Ok(BindInfo {
         busid: busid.to_string(),
         original_driver,
         already_bound: false,
     })
+}
+
+/// Authorize a device that is already owned by `usbip-host`.
+///
+/// USBGuard can keep ADB-capable Android devices unauthorized so the generic
+/// USB driver never configures them before the handoff. Once `usbip-host`
+/// owns the device, USBGuard (or the kernel `authorized` attribute) must allow
+/// it or the remote side sees an unusable device. If the USBGuard CLI is
+/// present, prefer it so the daemon's policy state matches; otherwise fall
+/// back to writing sysfs `authorized=1`.
+pub fn ensure_authorized(sysfs: &Sysfs, busid: &str) -> Result<()> {
+    let _guard = export_lock();
+    ensure_authorized_locked(sysfs, busid)
+}
+
+fn ensure_authorized_locked(sysfs: &Sysfs, busid: &str) -> Result<()> {
+    ensure_authorized_inner(sysfs, busid, true)
+}
+
+fn ensure_authorized_inner(sysfs: &Sysfs, busid: &str, use_usbguard_cli: bool) -> Result<()> {
+    if !is_safe_busid(busid) {
+        bail!("invalid busid {busid:?}");
+    }
+    let Some(dev) = sysfs.find(busid)? else {
+        bail!("USB device {busid} not found");
+    };
+    if dev.driver.as_deref() != Some(USBIP_HOST_DRIVER) {
+        bail!("refusing to authorize {busid}: not bound to usbip-host");
+    }
+    if dev.authorized != Some(false) {
+        return Ok(());
+    }
+
+    tracing::info!(
+        busid,
+        "device is unauthorized after usbip-host bind; authorizing"
+    );
+    if use_usbguard_cli
+        && try_usbguard_allow(busid)
+        && wait_until(Duration::from_millis(500), || is_authorized(sysfs, busid))
+    {
+        tracing::info!(busid, "device authorized via USBGuard");
+        return Ok(());
+    }
+
+    system::write_sysfs(&sysfs.device_dir(busid).join("authorized"), "1")
+        .with_context(|| format!("cannot write authorized=1 for USB device {busid}"))?;
+    if !wait_until(Duration::from_secs(2), || is_authorized(sysfs, busid)) {
+        match sysfs.find(busid)? {
+            Some(_) => bail!(
+                "USB device {busid} is still unauthorized after writing authorized=1 \
+                 (check USBGuard policy)"
+            ),
+            None => bail!("USB device {busid} disappeared while being authorized"),
+        }
+    }
+    tracing::info!(busid, "device authorized after usbip-host bind");
+    Ok(())
+}
+
+fn is_authorized(sysfs: &Sysfs, busid: &str) -> bool {
+    matches!(sysfs.find(busid), Ok(Some(dev)) if dev.authorized == Some(true))
+}
+
+fn try_usbguard_allow(busid: &str) -> bool {
+    let rule = format!("via-port \"{busid}\"");
+    let mut child = match Command::new("usbguard")
+        .args(["allow-device", &rule])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::debug!(
+                busid,
+                error = %err,
+                "usbguard CLI is not available; using sysfs authorization"
+            );
+            return false;
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return true;
+                }
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                tracing::debug!(
+                    busid,
+                    %status,
+                    stderr = %stderr.trim(),
+                    "usbguard allow-device failed; using sysfs authorization"
+                );
+                return false;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    tracing::warn!(
+                        busid,
+                        "usbguard allow-device timed out; using sysfs authorization"
+                    );
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::debug!(
+                    busid,
+                    error = %err,
+                    "cannot wait for usbguard allow-device; using sysfs authorization"
+                );
+                return false;
+            }
+        }
+    }
 }
 
 /// Unbind a device from `usbip-host` and let the USB core probe its normal
@@ -449,5 +587,58 @@ mod tests {
         let sysfs = fake_match(tmp.path(), "1-2\n \n");
         assert!(armed_busids(&sysfs).is_empty());
         assert!(!is_armed(&sysfs, "1-2"));
+    }
+
+    fn fake_bound_device(root: &std::path::Path, authorized: Option<&str>) -> Sysfs {
+        let host = root.join("bus/usb/drivers/usbip-host");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("match_busid"), "1-2 \n").unwrap();
+        let dev = root.join("bus/usb/devices/1-2");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("idVendor"), "04e8\n").unwrap();
+        std::fs::write(dev.join("idProduct"), "6860\n").unwrap();
+        if let Some(value) = authorized {
+            std::fs::write(dev.join("authorized"), value).unwrap();
+        }
+        std::os::unix::fs::symlink(&host, dev.join("driver")).unwrap();
+        Sysfs::with_root(root)
+    }
+
+    #[test]
+    fn authorizes_unauthorized_device_after_bind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = fake_bound_device(tmp.path(), Some("0\n"));
+        ensure_authorized_inner(&sysfs, "1-2", false).unwrap();
+        let value =
+            std::fs::read_to_string(tmp.path().join("bus/usb/devices/1-2/authorized")).unwrap();
+        assert_eq!(value.trim(), "1");
+    }
+
+    #[test]
+    fn refuses_to_authorize_device_not_owned_by_usbip_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = tmp.path().join("bus/usb/devices/1-2");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("idVendor"), "04e8\n").unwrap();
+        std::fs::write(dev.join("idProduct"), "6860\n").unwrap();
+        std::fs::write(dev.join("authorized"), "0\n").unwrap();
+        let sysfs = Sysfs::with_root(tmp.path());
+        let err = ensure_authorized_inner(&sysfs, "1-2", false).unwrap_err();
+        assert!(format!("{err:#}").contains("not bound to usbip-host"));
+        assert_eq!(
+            std::fs::read_to_string(dev.join("authorized")).unwrap(),
+            "0\n"
+        );
+    }
+
+    #[test]
+    fn already_authorized_device_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = fake_bound_device(tmp.path(), Some("1\n"));
+        ensure_authorized_inner(&sysfs, "1-2", false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("bus/usb/devices/1-2/authorized")).unwrap(),
+            "1\n"
+        );
     }
 }

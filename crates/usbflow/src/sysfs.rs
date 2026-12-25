@@ -29,6 +29,10 @@ pub struct LocalDevice {
     pub manufacturer: Option<String>,
     pub serial: Option<String>,
     pub driver: Option<String>,
+    /// Kernel authorization state (`authorized`), normally 1. USBGuard keeps
+    /// matched devices at 0 so their interfaces are not configured before
+    /// `usbip-host` claims them.
+    pub authorized: Option<bool>,
     /// Value of `usbip_status` when the device is bound to `usbip-host`.
     pub usbip_status: Option<u8>,
     pub syspath: PathBuf,
@@ -310,6 +314,7 @@ impl Sysfs {
             manufacturer: self.trimmed_attr(&dir, "manufacturer"),
             serial: self.trimmed_attr(&dir, "serial"),
             driver: self.driver_of(&dir),
+            authorized: self.dec_attr(&dir, "authorized").map(|value| value != 0),
             usbip_status: self
                 .attr(&dir, "usbip_status")
                 .and_then(|s| s.trim().parse::<u8>().ok()),
@@ -448,6 +453,7 @@ mod tests {
         write(&dev, "product", "Unifying Receiver\n");
         write(&dev, "manufacturer", "Logitech\n");
         write(&dev, "usbip_status", "1\n");
+        write(&dev, "authorized", "0\n");
         write(&intf0, "bInterfaceClass", "03\n");
         write(&intf0, "bInterfaceSubClass", "01\n");
         write(&intf0, "bInterfaceProtocol", "01\n");
@@ -469,6 +475,7 @@ mod tests {
         assert_eq!(d.interfaces[0].class, 3);
         assert_eq!(d.product.as_deref(), Some("Unifying Receiver"));
         assert_eq!(d.usbip_status, Some(1));
+        assert_eq!(d.authorized, Some(false));
         assert!(!d.is_exported());
         assert!(!d.is_in_use());
     }

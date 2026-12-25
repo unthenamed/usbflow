@@ -7,7 +7,10 @@
 
 [Unit]
 Description=usbflow (symmetric USB port sender/receiver)
-After=network-online.target
+# usbguard.service is optional; ordering only applies when it is installed and
+# enabled. Starting USBGuard first lets usbflow bind then authorize affected
+# Android ADB devices without a window where the daemon re-applies its policy.
+After=network-online.target usbguard.service
 Wants=network-online.target
 
 [Service]
