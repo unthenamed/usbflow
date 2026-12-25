@@ -95,6 +95,11 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub modprobe: bool,
 
+    /// Authorize a device after `usbip-host` binds it. Enables the USBGuard /
+    /// Android ADB handoff when the device was held unauthorized.
+    #[serde(default = "default_true")]
+    pub auto_authorize: bool,
+
     /// Timeout for the USB/IP handshake (not for the data plane).
     #[serde(default = "default_timeout")]
     pub handshake_timeout_secs: u64,
@@ -170,6 +175,7 @@ impl fmt::Debug for Config {
             .field("auto_bind", &self.auto_bind)
             .field("auto_unbind", &self.auto_unbind)
             .field("modprobe", &self.modprobe)
+            .field("auto_authorize", &self.auto_authorize)
             .field("handshake_timeout_secs", &self.handshake_timeout_secs)
             .field("max_sessions", &self.max_sessions)
             .field("session_poll_secs", &self.session_poll_secs)
@@ -190,6 +196,7 @@ impl Default for Config {
             auto_bind: false,
             auto_unbind: true,
             modprobe: true,
+            auto_authorize: true,
             handshake_timeout_secs: default_timeout(),
             max_sessions: default_max_sessions(),
             session_poll_secs: default_poll(),

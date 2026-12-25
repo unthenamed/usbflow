@@ -59,6 +59,10 @@ session_poll_secs = 2
 
 modprobe = true
 
+# Authorize a device after usbip-host binds it. Keep on for USBGuard/Android
+# ADB handoff; turn off to leave kernel authorization untouched.
+auto_authorize = true
+
 # error | warn | info | debug | trace
 log_level = "info"
 

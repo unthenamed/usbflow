@@ -440,6 +440,7 @@ enum ConfigField {
     MaxSessions,
     SessionPoll,
     Modprobe,
+    AutoAuthorize,
     LogLevel,
     AuthRequired,
     AuthToken,
@@ -447,7 +448,7 @@ enum ConfigField {
     AuthMinLen,
 }
 
-const CONFIG_FIELDS: [ConfigField; 21] = [
+const CONFIG_FIELDS: [ConfigField; 22] = [
     ConfigField::PeerId,
     ConfigField::Name,
     ConfigField::UsbipListen,
@@ -464,6 +465,7 @@ const CONFIG_FIELDS: [ConfigField; 21] = [
     ConfigField::MaxSessions,
     ConfigField::SessionPoll,
     ConfigField::Modprobe,
+    ConfigField::AutoAuthorize,
     ConfigField::LogLevel,
     ConfigField::AuthRequired,
     ConfigField::AuthToken,
@@ -478,18 +480,19 @@ impl ConfigField {
             Self::Name => "Nama",
             Self::UsbipListen => "USB/IP listen",
             Self::Advertise => "Advertise",
-            Self::ControlListen => "Kontrol listen",
+            Self::ControlListen => "Control listen",
             Self::Peers => "Peer tujuan",
             Self::WebListen => "Web listen",
             Self::StateDir => "State dir",
             Self::AutoApprove => "Auto-approve",
             Self::AutoAttach => "Auto-attach",
-            Self::OfflineGrace => "Offline grace (detik)",
+            Self::OfflineGrace => "Offline grace (s)",
             Self::RetryMs => "Retry (ms)",
-            Self::HandshakeTimeout => "Handshake timeout (detik)",
+            Self::HandshakeTimeout => "Handshake timeout (s)",
             Self::MaxSessions => "Max sessions",
-            Self::SessionPoll => "Poll sesi (detik)",
-            Self::Modprobe => "modprobe",
+            Self::SessionPoll => "Poll sesi (s)",
+            Self::Modprobe => "Modprobe",
+            Self::AutoAuthorize => "Auto-authorize (USBGuard)",
             Self::LogLevel => "Log level",
             Self::AuthRequired => "Auth wajib",
             Self::AuthToken => "Auth token",
@@ -501,7 +504,11 @@ impl ConfigField {
     fn is_bool(self) -> bool {
         matches!(
             self,
-            Self::AutoApprove | Self::AutoAttach | Self::Modprobe | Self::AuthRequired
+            Self::AutoApprove
+                | Self::AutoAttach
+                | Self::Modprobe
+                | Self::AutoAuthorize
+                | Self::AuthRequired
         )
     }
 
@@ -549,6 +556,7 @@ impl ConfigField {
             Self::MaxSessions => cfg.max_sessions.to_string(),
             Self::SessionPoll => cfg.session_poll_secs.to_string(),
             Self::Modprobe => on_off(cfg.modprobe),
+            Self::AutoAuthorize => on_off(cfg.auto_authorize),
             Self::LogLevel => cfg
                 .log_level
                 .clone()
@@ -596,9 +604,11 @@ impl ConfigField {
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
             Self::AuthMinLen => cfg.auth.min_token_len.to_string(),
-            Self::AutoApprove | Self::AutoAttach | Self::Modprobe | Self::AuthRequired => {
-                String::new()
-            }
+            Self::AutoApprove
+            | Self::AutoAttach
+            | Self::Modprobe
+            | Self::AutoAuthorize
+            | Self::AuthRequired => String::new(),
         }
     }
 
@@ -614,6 +624,10 @@ impl ConfigField {
             }
             Self::Modprobe => {
                 cfg.modprobe = !cfg.modprobe;
+                true
+            }
+            Self::AutoAuthorize => {
+                cfg.auto_authorize = !cfg.auto_authorize;
                 true
             }
             Self::AuthRequired => {
@@ -658,7 +672,7 @@ impl ConfigField {
                 }
             }
             Self::ControlListen => {
-                set_socket_addr(&mut cfg.control_listen, value, "Kontrol listen")
+                set_socket_addr(&mut cfg.control_listen, value, "Control listen")
             }
             Self::Peers => {
                 let mut peers = Vec::new();
@@ -754,9 +768,11 @@ impl ConfigField {
                 cfg.auth.min_token_len = min;
                 Ok(())
             }
-            Self::AutoApprove | Self::AutoAttach | Self::Modprobe | Self::AuthRequired => {
-                Err("gunakan Space/Enter untuk mengubah pilihan on/off".into())
-            }
+            Self::AutoApprove
+            | Self::AutoAttach
+            | Self::Modprobe
+            | Self::AutoAuthorize
+            | Self::AuthRequired => Err("gunakan Space/Enter untuk mengubah pilihan on/off".into()),
         }
     }
 }
@@ -910,7 +926,6 @@ struct Flash {
 struct App {
     node_endpoint: HttpEndpoint,
     client_endpoint: HttpEndpoint,
-    peer: bool,
     editor: ConfigEditor,
     node: Remote<NodeSnapshot>,
     client: Remote<ClientSnapshot>,
@@ -942,7 +957,6 @@ impl App {
         Self {
             node_endpoint,
             client_endpoint,
-            peer: true,
             editor,
             node: Remote::default(),
             client: Remote::default(),
@@ -1110,10 +1124,6 @@ impl App {
             KeyCode::Char('r') => {
                 force_node.store(true, Ordering::Relaxed);
                 force_client.store(true, Ordering::Relaxed);
-                return false;
-            }
-            KeyCode::Char('t') => {
-                self.toggle_auto_approve(action_tx);
                 return false;
             }
             KeyCode::Tab | KeyCode::BackTab => {
@@ -1349,30 +1359,6 @@ impl App {
         }
     }
 
-    fn toggle_auto_approve(&mut self, action_tx: &Sender<ActionJob>) {
-        let Some(client) = &self.client.data else {
-            let role = if self.peer { "terima" } else { "client" };
-            self.set_flash(format!("data {role} belum tersedia"), true);
-            return;
-        };
-        let enabled = !client.auto_approve;
-        let request = ActionRequest {
-            endpoint: self.client_endpoint.clone(),
-            path: "/api/settings",
-            body: serde_json::json!({ "auto_approve": enabled }),
-            error_label: "ubah auto-approve".into(),
-            success: format!(
-                "auto-approve {}",
-                if enabled {
-                    "diaktifkan"
-                } else {
-                    "dinonaktifkan"
-                }
-            ),
-        };
-        self.dispatch(action_tx, request);
-    }
-
     fn handle_node_key(&mut self, code: KeyCode, action_tx: &Sender<ActionJob>) {
         match self.node_panel {
             NodePanel::Ports => {
@@ -1429,13 +1415,8 @@ impl App {
                     KeyCode::Home => self.node_client_sel = 0,
                     KeyCode::End => self.node_client_sel = len.saturating_sub(1),
                     KeyCode::Char('a') => {
-                        let prompt = if self.peer {
-                            "Endpoint peer tujuan (host:port), mis. 10.8.0.2:3241"
-                        } else {
-                            "Endpoint client (host:port), mis. 10.8.0.2:3241"
-                        };
                         self.input = Some(InputState {
-                            prompt: prompt.into(),
+                            prompt: "Endpoint peer tujuan (host:port), mis. 10.8.0.2:3241".into(),
                             value: String::new(),
                             secret: false,
                             target: InputTarget::AddPeer,
@@ -1448,12 +1429,10 @@ impl App {
                             .as_ref()
                             .and_then(|node| node.clients.get(self.node_client_sel))
                         else {
-                            let what = if self.peer { "peer tujuan" } else { "client" };
-                            self.set_flash(format!("tidak ada {what} terpilih"), true);
+                            self.set_flash("tidak ada peer tujuan terpilih", true);
                             return;
                         };
                         let endpoint = client.endpoint.clone();
-                        let target = if self.peer { "peer tujuan" } else { "client" };
                         let request = ActionRequest {
                             endpoint: self.node_endpoint.clone(),
                             path: "/api/clients",
@@ -1461,8 +1440,8 @@ impl App {
                                 "action": "remove",
                                 "endpoint": endpoint,
                             }),
-                            error_label: format!("hapus {target} {endpoint}"),
-                            success: format!("{target} {endpoint} dihapus"),
+                            error_label: format!("hapus peer tujuan {endpoint}"),
+                            success: format!("peer tujuan {endpoint} dihapus"),
                         };
                         self.dispatch(action_tx, request);
                     }
@@ -1500,25 +1479,14 @@ impl App {
                         self.client_port_sel = 0;
                     }
                     KeyCode::Char('a') => {
-                        let label = if self.peer {
-                            "peer disetujui"
-                        } else {
-                            "node disetujui"
-                        };
-                        self.node_action(action_tx, "approve", label);
+                        self.node_action(action_tx, "approve", "peer disetujui");
                     }
                     KeyCode::Char('x') => {
-                        let label = if self.peer {
-                            "peer ditolak"
-                        } else {
-                            "node ditolak"
-                        };
-                        self.node_action(action_tx, "reject", label);
+                        self.node_action(action_tx, "reject", "peer ditolak");
                     }
                     KeyCode::Char(' ') | KeyCode::Char('e') => {
                         let Some(node) = self.selected_client_node() else {
-                            let what = if self.peer { "peer" } else { "node" };
-                            self.set_flash(format!("tidak ada {what} terpilih"), true);
+                            self.set_flash("tidak ada peer terpilih", true);
                             return;
                         };
                         let (action, label) = if node.enabled {
@@ -1552,8 +1520,7 @@ impl App {
                     KeyCode::End => self.client_port_sel = len.saturating_sub(1),
                     KeyCode::Char(' ') | KeyCode::Enter => {
                         let Some(node) = self.selected_client_node() else {
-                            let what = if self.peer { "peer" } else { "node" };
-                            self.set_flash(format!("tidak ada {what} terpilih"), true);
+                            self.set_flash("tidak ada peer terpilih", true);
                             return;
                         };
                         let Some(port) = node.ports.get(self.client_port_sel) else {
@@ -1598,8 +1565,7 @@ impl App {
 
     fn node_action(&mut self, tx: &Sender<ActionJob>, action: &str, label: &str) {
         let Some(node) = self.selected_client_node() else {
-            let what = if self.peer { "peer" } else { "node" };
-            self.set_flash(format!("tidak ada {what} terpilih"), true);
+            self.set_flash("tidak ada peer terpilih", true);
             return;
         };
         let node_id = node.node_id.clone();
@@ -2068,6 +2034,74 @@ fn status_style(status: &str) -> Style {
     }
 }
 
+fn red() -> Style {
+    Style::default().fg(Color::Red)
+}
+
+fn yellow() -> Style {
+    Style::default().fg(Color::Yellow)
+}
+
+fn green() -> Style {
+    Style::default().fg(Color::Green)
+}
+
+fn local_port_status(port: &PortState) -> (String, Style) {
+    if port.error.is_some() {
+        ("error".into(), red())
+    } else if !port.present {
+        ("kosong".into(), muted())
+    } else if port.exported && port.in_use {
+        ("dipakai".into(), yellow())
+    } else if port.exported {
+        ("siap".into(), green())
+    } else {
+        ("terpasang".into(), yellow())
+    }
+}
+
+fn remote_port_status(port: &ClientPort) -> (String, Style) {
+    if port.port.error.is_some() {
+        return ("error".into(), red());
+    }
+    if let Some(attachment) = &port.attachment {
+        if attachment.error.is_some() || attachment.status == "error" {
+            return ("gagal".into(), red());
+        }
+        let label = match attachment.status.as_str() {
+            "attached" => "terhubung".to_string(),
+            "attaching" => "menghubungkan".to_string(),
+            "detaching" => "melepas".to_string(),
+            other => other.to_string(),
+        };
+        return (label, status_style(&attachment.status));
+    }
+    if !port.client_enabled {
+        ("nonaktif".into(), muted())
+    } else if !port.port.present || !port.port.exported {
+        ("menunggu".into(), muted())
+    } else if port.port.in_use {
+        ("sibuk".into(), yellow())
+    } else {
+        ("siap".into(), green())
+    }
+}
+
+fn device_label(port: &PortState) -> String {
+    if let Some(device) = &port.device {
+        let name = device
+            .product
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "USB device".into());
+        format!("{name} [{}]", device.vid_pid)
+    } else if port.is_hub {
+        "(hub)".into()
+    } else {
+        "-".into()
+    }
+}
+
 fn connection_badge<T>(remote: &Remote<T>) -> (&'static str, Style) {
     if remote.error.is_some() {
         (
@@ -2118,7 +2152,7 @@ fn draw(frame: &mut Frame, app: &App) {
         Screen::Settings => render_settings_screen(frame, body, app),
     }
     if app.help {
-        render_help(frame, area, app.peer);
+        render_help(frame, area);
     }
     if let Some(input) = &app.input {
         render_input(frame, area, input);
@@ -2141,11 +2175,6 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     };
     let (node_text, node_style) = connection_badge(&app.node);
     let (client_text, client_style) = connection_badge(&app.client);
-    let (node_label, client_label, node_role, client_role) = if app.peer {
-        ("[1] Kirim", "[2] Terima", "kirim: ", "terima: ")
-    } else {
-        ("[1] Node", "[2] Client", "node: ", "client: ")
-    };
     let line = Line::from(vec![
         Span::styled(
             " usbflow ",
@@ -2155,9 +2184,9 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        tab(node_label, app.screen == Screen::Node),
+        tab("[1] Kirim", app.screen == Screen::Node),
         Span::raw(" "),
-        tab(client_label, app.screen == Screen::Client),
+        tab("[2] Terima", app.screen == Screen::Client),
         Span::raw(" "),
         tab(
             if app.editor.dirty {
@@ -2168,18 +2197,16 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
             app.screen == Screen::Settings,
         ),
         Span::raw("  │  "),
-        Span::styled(node_role, muted()),
+        Span::styled("kirim ", muted()),
         Span::styled(node_text, node_style),
         Span::raw("  "),
-        Span::styled(client_role, muted()),
+        Span::styled("terima ", muted()),
         Span::styled(client_text, client_style),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }
 
 fn render_node_screen(frame: &mut Frame, area: Rect, app: &App) {
-    let role = if app.peer { "kirim" } else { "node" };
-    let role_title = if app.peer { "Kirim" } else { "Node" };
     let Some(snapshot) = &app.node.data else {
         let chunks = Layout::vertical([
             Constraint::Length(1),
@@ -2190,13 +2217,13 @@ fn render_node_screen(frame: &mut Frame, area: Rect, app: &App) {
         render_summary_line(
             frame,
             chunks[0],
-            format!("{role}  {}", app.node_endpoint.url),
+            format!("kirim  {}", app.node_endpoint.url),
             app.node.error.as_deref(),
         );
         render_unavailable(
             frame,
             chunks[1],
-            role_title,
+            "Kirim",
             &app.node_endpoint.url,
             app.node.error.as_deref(),
         );
@@ -2224,7 +2251,7 @@ fn render_node_screen(frame: &mut Frame, area: Rect, app: &App) {
         frame,
         chunks[0],
         format!(
-            "{role}  {} ({})  v{}  usbip={}{}",
+            "kirim  {} ({})  v{}  usbip={}{}",
             snapshot.node.name,
             snapshot.node.node_id,
             snapshot.node.version,
@@ -2265,60 +2292,26 @@ fn render_node_ports(frame: &mut Frame, area: Rect, app: &App, snapshot: &NodeSn
         );
         return;
     }
-    let header = Row::new(vec![
-        "ON", "BUSID", "PRS", "EXP", "USE", "VID:PID", "SPEED", "PRODUCT",
-    ])
-    .style(muted().add_modifier(Modifier::BOLD));
+    let header = Row::new(vec!["ON", "PORT", "STATUS", "PERANGKAT"])
+        .style(muted().add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = snapshot
         .ports
         .iter()
         .map(|port| {
-            let device = port.device.as_ref();
-            let mut product = device
-                .and_then(|dev| dev.product.clone())
-                .unwrap_or_else(|| {
-                    if port.is_hub {
-                        "(hub)".into()
-                    } else {
-                        "-".into()
-                    }
-                });
-            if port.error.is_some() {
-                product.push_str(" !");
-            }
+            let (status, style) = local_port_status(port);
             Row::new(vec![
                 Cell::from(if port.enabled { "on" } else { "off" }).style(yes_style(port.enabled)),
-                Cell::from(port.busid.clone()).style(if port.error.is_some() {
-                    Style::default().fg(Color::Red)
-                } else {
-                    Style::default()
-                }),
-                Cell::from(if port.present { "yes" } else { "-" }).style(yes_style(port.present)),
-                Cell::from(if port.exported { "yes" } else { "-" }).style(yes_style(port.exported)),
-                Cell::from(if port.in_use { "yes" } else { "-" }).style(yes_style(port.in_use)),
-                Cell::from(
-                    device
-                        .map(|dev| dev.vid_pid.clone())
-                        .unwrap_or_else(|| "-".into()),
-                ),
-                Cell::from(
-                    device
-                        .map(|dev| dev.speed.clone())
-                        .unwrap_or_else(|| "-".into()),
-                ),
-                Cell::from(product),
+                Cell::from(port.busid.clone()),
+                Cell::from(status).style(style),
+                Cell::from(device_label(port)),
             ])
         })
         .collect();
     let widths = [
         Constraint::Length(3),
         Constraint::Length(8),
-        Constraint::Length(3),
-        Constraint::Length(3),
-        Constraint::Length(3),
-        Constraint::Length(9),
-        Constraint::Length(7),
-        Constraint::Min(8),
+        Constraint::Length(14),
+        Constraint::Min(16),
     ];
     let table = Table::new(rows, widths)
         .header(header)
@@ -2374,43 +2367,40 @@ fn render_node_detail(frame: &mut Frame, area: Rect, app: &App, snapshot: &NodeS
 
 fn render_node_clients(frame: &mut Frame, area: Rect, app: &App, snapshot: &NodeSnapshot) {
     let focused = app.node_panel == NodePanel::Clients;
-    let title = if app.peer {
-        "Peer tujuan"
-    } else {
-        "Client control"
-    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style(focused))
-        .title(format!(" {title} ({}) ", snapshot.clients.len()));
+        .title(format!(" Peer tujuan ({}) ", snapshot.clients.len()));
     if snapshot.clients.is_empty() {
-        let empty = if app.peer {
-            "Belum ada peer tujuan. Tekan a untuk menambah endpoint control peer."
-        } else {
-            "Belum ada client. Tekan a untuk menambah endpoint control."
-        };
-        frame.render_widget(Paragraph::new(empty).style(muted()).block(block), area);
+        frame.render_widget(
+            Paragraph::new("Belum ada peer tujuan. Tekan a untuk menambah endpoint.")
+                .style(muted())
+                .block(block),
+            area,
+        );
         return;
     }
-    let header = Row::new(vec!["ENDPOINT", "STATUS", "LINK", "MESSAGE"])
+    let header = Row::new(vec!["ENDPOINT", "STATUS", "KETERANGAN"])
         .style(muted().add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = snapshot
         .clients
         .iter()
         .map(|client| {
+            let status = if client.connected {
+                "terhubung".to_string()
+            } else {
+                client.status.clone()
+            };
             Row::new(vec![
                 Cell::from(client.endpoint.clone()),
-                Cell::from(client.status.clone()).style(status_style(&client.status)),
-                Cell::from(if client.connected { "yes" } else { "no" })
-                    .style(yes_style(client.connected)),
+                Cell::from(status.clone()).style(status_style(&client.status)),
                 Cell::from(client.message.clone().unwrap_or_default()).style(muted()),
             ])
         })
         .collect();
     let widths = [
-        Constraint::Length(26),
-        Constraint::Length(10),
-        Constraint::Length(5),
+        Constraint::Length(24),
+        Constraint::Length(12),
         Constraint::Min(10),
     ];
     let table = Table::new(rows, widths)
@@ -2424,8 +2414,6 @@ fn render_node_clients(frame: &mut Frame, area: Rect, app: &App, snapshot: &Node
 }
 
 fn render_client_screen(frame: &mut Frame, area: Rect, app: &App) {
-    let role = if app.peer { "terima" } else { "client" };
-    let role_title = if app.peer { "Terima" } else { "Client" };
     let Some(snapshot) = &app.client.data else {
         let chunks = Layout::vertical([
             Constraint::Length(1),
@@ -2436,13 +2424,13 @@ fn render_client_screen(frame: &mut Frame, area: Rect, app: &App) {
         render_summary_line(
             frame,
             chunks[0],
-            format!("{role}  {}", app.client_endpoint.url),
+            format!("terima  {}", app.client_endpoint.url),
             app.client.error.as_deref(),
         );
         render_unavailable(
             frame,
             chunks[1],
-            role_title,
+            "Terima",
             &app.client_endpoint.url,
             app.client.error.as_deref(),
         );
@@ -2464,9 +2452,8 @@ fn render_client_screen(frame: &mut Frame, area: Rect, app: &App) {
         frame,
         chunks[0],
         format!(
-            "{role}  auto-approve={}  {}={} (online {})",
+            "terima  auto-approve={}  peer={} (online {})",
             if snapshot.auto_approve { "on" } else { "off" },
-            if app.peer { "peer" } else { "node" },
             snapshot.nodes.len(),
             online
         ),
@@ -2480,26 +2467,20 @@ fn render_client_screen(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_client_nodes(frame: &mut Frame, area: Rect, app: &App, snapshot: &ClientSnapshot) {
     let focused = app.client_panel == ClientPanel::Nodes;
-    let title = if app.peer { "Peer" } else { "Node" };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style(focused))
-        .title(format!(" {title} ({}) ", snapshot.nodes.len()));
+        .title(format!(" Peer ({}) ", snapshot.nodes.len()));
     if snapshot.nodes.is_empty() {
-        let empty = if app.peer {
-            "Belum ada peer terhubung. Peer lain harus mendial endpoint control peer ini."
-        } else {
-            "Belum ada node terhubung. Node harus mendial endpoint control client ini."
-        };
-        frame.render_widget(Paragraph::new(empty).style(muted()).block(block), area);
+        frame.render_widget(
+            Paragraph::new("Belum ada peer terhubung.")
+                .style(muted())
+                .block(block),
+            area,
+        );
         return;
     }
-    let (id_column, addr_column) = if app.peer {
-        ("PEER", "ADDR")
-    } else {
-        ("NODE", "PEER")
-    };
-    let header = Row::new(vec!["STATUS", "ON", id_column, addr_column])
+    let header = Row::new(vec!["ON", "STATUS", "PEER", "ALAMAT"])
         .style(muted().add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = snapshot
         .nodes
@@ -2511,16 +2492,16 @@ fn render_client_nodes(frame: &mut Frame, area: Rect, app: &App, snapshot: &Clie
                 format!("{} ({})", node.name, node.node_id)
             };
             Row::new(vec![
-                Cell::from(node.status.clone()).style(status_style(&node.status)),
                 Cell::from(if node.enabled { "on" } else { "off" }).style(yes_style(node.enabled)),
+                Cell::from(node.status.clone()).style(status_style(&node.status)),
                 Cell::from(name),
                 Cell::from(node.peer.clone()).style(muted()),
             ])
         })
         .collect();
     let widths = [
-        Constraint::Length(9),
         Constraint::Length(3),
+        Constraint::Length(9),
         Constraint::Min(12),
         Constraint::Min(12),
     ];
@@ -2545,82 +2526,51 @@ fn render_client_ports(frame: &mut Frame, area: Rect, app: &App, snapshot: &Clie
         .border_style(border_style(focused))
         .title(title);
     let Some(node) = selected_node else {
-        let text = if app.peer {
-            "Pilih peer untuk melihat port-nya."
-        } else {
-            "Pilih node untuk melihat port-nya."
-        };
-        frame.render_widget(Paragraph::new(text).style(muted()).block(block), area);
+        frame.render_widget(
+            Paragraph::new("Pilih peer untuk melihat port-nya.")
+                .style(muted())
+                .block(block),
+            area,
+        );
         return;
     };
     if node.ports.is_empty() {
-        let text = if app.peer {
-            "Peer ini belum melaporkan port USB."
-        } else {
-            "Node ini belum melaporkan port USB."
-        };
-        frame.render_widget(Paragraph::new(text).style(muted()).block(block), area);
+        frame.render_widget(
+            Paragraph::new("Peer ini belum melaporkan port USB.")
+                .style(muted())
+                .block(block),
+            area,
+        );
         return;
     }
-    let header = Row::new(vec![
-        "ON", "BUSID", "PRS", "EXP", "VID:PID", "VHCI", "ATTACH", "PRODUCT",
-    ])
-    .style(muted().add_modifier(Modifier::BOLD));
+    let header = Row::new(vec!["ON", "PORT", "STATUS", "VHCI", "PERANGKAT"])
+        .style(muted().add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = node
         .ports
         .iter()
         .map(|port| {
-            let device = port.port.device.as_ref();
-            let (vhci, attach, attach_style) = match &port.attachment {
-                Some(attachment) => (
-                    attachment.vhci_port.to_string(),
-                    attachment.status.clone(),
-                    status_style(&attachment.status),
-                ),
-                None if port.port.in_use => ("-".into(), "busy".into(), status_style("busy")),
-                None => ("-".into(), "-".into(), muted()),
-            };
-            let product = device
-                .and_then(|dev| dev.product.clone())
-                .unwrap_or_else(|| {
-                    if port.port.is_hub {
-                        "(hub)".into()
-                    } else {
-                        "-".into()
-                    }
-                });
+            let (status, style) = remote_port_status(port);
+            let vhci = port
+                .attachment
+                .as_ref()
+                .map(|attachment| attachment.vhci_port.to_string())
+                .unwrap_or_else(|| "-".into());
             Row::new(vec![
                 Cell::from(if port.client_enabled { "on" } else { "off" })
                     .style(yes_style(port.client_enabled)),
-                Cell::from(port.port.busid.clone()).style(if port.port.error.is_some() {
-                    Style::default().fg(Color::Red)
-                } else {
-                    Style::default()
-                }),
-                Cell::from(if port.port.present { "yes" } else { "-" })
-                    .style(yes_style(port.port.present)),
-                Cell::from(if port.port.exported { "yes" } else { "-" })
-                    .style(yes_style(port.port.exported)),
-                Cell::from(
-                    device
-                        .map(|dev| dev.vid_pid.clone())
-                        .unwrap_or_else(|| "-".into()),
-                ),
+                Cell::from(port.port.busid.clone()),
+                Cell::from(status).style(style),
                 Cell::from(vhci),
-                Cell::from(attach).style(attach_style),
-                Cell::from(product),
+                Cell::from(device_label(&port.port)),
             ])
         })
         .collect();
     let widths = [
         Constraint::Length(3),
         Constraint::Length(8),
-        Constraint::Length(3),
-        Constraint::Length(3),
-        Constraint::Length(9),
+        Constraint::Length(15),
         Constraint::Length(4),
-        Constraint::Length(8),
-        Constraint::Min(8),
+        Constraint::Min(16),
     ];
     let table = Table::new(rows, widths)
         .header(header)
@@ -2653,10 +2603,7 @@ fn render_client_detail(frame: &mut Frame, area: Rect, app: &App, snapshot: &Cli
             )));
         }
         if let Some(attachment) = &port.attachment {
-            let mut text = format!(
-                "  vhci={} status={}",
-                attachment.vhci_port, attachment.status
-            );
+            let mut text = format!("  vhci={} ({})", attachment.vhci_port, attachment.status);
             if !attachment.vid_pid.is_empty() {
                 text.push_str(&format!(" vid_pid={}", attachment.vid_pid));
             }
@@ -2690,7 +2637,7 @@ fn render_settings_screen(frame: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(6),
-        Constraint::Length(2),
+        Constraint::Length(1),
         Constraint::Length(2),
     ])
     .split(area);
@@ -2724,42 +2671,37 @@ fn render_settings_actions(frame: &mut Frame, area: Rect, app: &App) {
         .add_modifier(Modifier::BOLD);
     let key = |label: &'static str| Span::styled(label, key_style);
     let label = |text: &'static str| Span::styled(text, muted());
-    let lines = vec![
-        Line::from(vec![
-            Span::raw(" "),
-            key("[s]"),
-            label(" simpan & jalankan  "),
-            key("[p]"),
-            label(" start/restart daemon  "),
-            key("[x]"),
-            label(" stop daemon"),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            key("[g]"),
-            label(" generate token file  "),
-            key("[c]"),
-            label(" copy token  "),
-            Span::styled(
-                if app.editor.draft.auth.token_file.is_some() {
-                    "mode: token file"
-                } else if app.editor.draft.auth.token.is_some() {
-                    "mode: token inline"
-                } else {
-                    "token belum diset"
-                },
-                muted(),
-            ),
-        ]),
-    ];
-    frame.render_widget(Paragraph::new(lines), area);
+    let line = Line::from(vec![
+        Span::raw(" "),
+        key("[s]"),
+        label(" simpan & jalan  "),
+        key("[p]"),
+        label(" start  "),
+        key("[x]"),
+        label(" stop  "),
+        key("[g]"),
+        label(" token file  "),
+        key("[c]"),
+        label(" salin token  "),
+        Span::styled(
+            if app.editor.draft.auth.token_file.is_some() {
+                "token: file"
+            } else if app.editor.draft.auth.token.is_some() {
+                "token: inline"
+            } else {
+                "token: belum diset"
+            },
+            muted(),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn render_config_fields(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style(true))
-        .title(" Semua pengaturan peer — Enter/Space ubah, s simpan & jalankan ");
+        .title(" Pengaturan peer ");
     let header = Row::new(vec!["SETELAN", "NILAI"]).style(muted().add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = CONFIG_FIELDS
         .iter()
@@ -2778,7 +2720,7 @@ fn render_config_fields(frame: &mut Frame, area: Rect, app: &App) {
             ])
         })
         .collect();
-    let table = Table::new(rows, [Constraint::Length(28), Constraint::Min(20)])
+    let table = Table::new(rows, [Constraint::Length(27), Constraint::Min(20)])
         .header(header)
         .block(block)
         .column_spacing(2)
@@ -2833,19 +2775,19 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
     let hints = match (app.screen, app.node_panel, app.client_panel) {
         (Screen::Node, NodePanel::Ports, _) => {
-            "q keluar · ↑↓ pilih · Space on/off · Tab panel · 1/2 layar · r segar · ? bantuan"
+            "↑↓ pilih · Space on/off · Tab peer · 1/2/3 layar · ? bantuan · q keluar"
         }
         (Screen::Node, NodePanel::Clients, _) => {
-            "q keluar · ↑↓ pilih · a tambah · d hapus · Tab panel · 1/2 · r segar · ? bantuan"
+            "↑↓ pilih · a tambah · d hapus · Tab port · 1/2/3 layar · ? · q keluar"
         }
         (Screen::Client, _, ClientPanel::Nodes) => {
-            "↑↓ pilih · a setujui · x tolak · Spc/e on/off · d detach · Tab panel · ? · q keluar"
+            "↑↓ pilih · a setujui · x tolak · Space/e on/off · d detach · Tab port"
         }
         (Screen::Client, _, ClientPanel::Ports) => {
-            "↑↓ pilih · Space attach on/off · Tab panel · t auto-approve · ? · q keluar"
+            "↑↓ pilih · Space attach on/off · Tab peer · 1/2/3 layar · ? · q keluar"
         }
         (Screen::Settings, _, _) => {
-            "↑↓ pilih · Enter/Space ubah · 1/2/3 layar · r segar · ? bantuan · q keluar"
+            "↑↓ pilih · Enter/Space ubah · 1/2/3 layar · ? bantuan · q keluar"
         }
     };
     frame.render_widget(
@@ -2866,46 +2808,31 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(message), chunks[1]);
 }
 
-fn render_help(frame: &mut Frame, area: Rect, peer: bool) {
-    let send = if peer { "Kirim" } else { "Node" };
-    let receive = if peer { "Terima" } else { "Client" };
-    let target = if peer { "Peer tujuan" } else { "Client" };
-    let remote = if peer { "peer" } else { "node" };
-    let width = area.width.saturating_sub(4).clamp(40, 86);
-    let height = area.height.saturating_sub(2).clamp(10, 32);
+fn render_help(frame: &mut Frame, area: Rect) {
+    let width = area.width.saturating_sub(4).clamp(40, 76);
+    let height = area.height.saturating_sub(2).clamp(10, 24);
     let rect = centered_rect(area, width, height);
+    let section = |title: &'static str| {
+        Line::from(Span::styled(
+            title,
+            Style::default().add_modifier(Modifier::BOLD),
+        ))
+    };
     let lines = vec![
-        Line::from(Span::styled(
-            "Global",
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  q / Ctrl-C keluar · 1 / 2 / 3 pindah layar · ? bantuan"),
-        Line::from("  r segarkan sekarang · t toggle auto-approve peer"),
+        section("Umum"),
+        Line::from("  q / Ctrl-C keluar · 1/2/3 pindah layar · r segar · ? bantuan"),
         Line::from(""),
-        Line::from(Span::styled(
-            format!("Layar {send}"),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  Port: Space / Enter       aktif/nonaktifkan ekspor port"),
-        Line::from(format!("  {target}: a tambah · d / Delete hapus endpoint")),
+        section("Layar Kirim"),
+        Line::from("  Port: Space on/off · Tab ke Peer tujuan"),
+        Line::from("  Peer tujuan: a tambah · d hapus"),
         Line::from(""),
-        Line::from(Span::styled(
-            format!("Layar {receive}"),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(format!(
-            "  {remote}: a / x setujui / tolak · Space / e on / off"
-        )),
-        Line::from(format!("  {remote}: d detach semua device milik {remote}")),
-        Line::from("  Port: Space / Enter       aktif/nonaktifkan auto-attach port"),
+        section("Layar Terima"),
+        Line::from("  Peer: a setujui · x tolak · Space/e on/off · d detach"),
+        Line::from("  Port: Space attach on/off · Tab ke Peer"),
         Line::from(""),
-        Line::from(Span::styled(
-            "Layar Pengaturan",
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  ↑↓ / Tab pindah setelan · Enter / Space ubah atau toggle"),
-        Line::from("  s simpan & jalankan · p start/restart · x stop daemon"),
-        Line::from("  g generate token file (konfirmasi) · c salin token (OSC 52)"),
+        section("Layar Atur"),
+        Line::from("  ↑↓ pilih · Enter/Space ubah · s simpan & jalankan"),
+        Line::from("  p start/restart · x stop · g token file · c salin token"),
     ];
     frame.render_widget(Clear, rect);
     let block = Block::default()
@@ -3159,6 +3086,7 @@ mod tests {
         assert!(ConfigField::AutoApprove.toggle(&mut editor.draft));
         assert!(ConfigField::AutoAttach.toggle(&mut editor.draft));
         assert!(ConfigField::Modprobe.toggle(&mut editor.draft));
+        assert!(ConfigField::AutoAuthorize.toggle(&mut editor.draft));
         ConfigField::OfflineGrace
             .apply(&mut editor.draft, "9")
             .unwrap();
@@ -3208,6 +3136,7 @@ mod tests {
         assert_eq!(loaded.max_sessions, 8);
         assert_eq!(loaded.session_poll_secs, 3);
         assert!(!loaded.modprobe);
+        assert!(!loaded.auto_authorize);
         assert_eq!(loaded.log_level.as_deref(), Some("debug"));
         assert_eq!(
             loaded.auth.token_file.as_deref(),

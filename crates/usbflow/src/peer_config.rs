@@ -84,6 +84,12 @@ pub struct PeerConfig {
     #[serde(default = "default_true")]
     pub modprobe: bool,
 
+    /// Authorize a device after `usbip-host` binds it. Keep this on when
+    /// USBGuard holds ADB-capable phones unauthorized; turn it off to leave
+    /// kernel authorization untouched.
+    #[serde(default = "default_true")]
+    pub auto_authorize: bool,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_level: Option<String>,
 
@@ -111,6 +117,7 @@ impl Default for PeerConfig {
             max_sessions: default_max_sessions(),
             session_poll_secs: default_poll(),
             modprobe: true,
+            auto_authorize: true,
             log_level: None,
             auth: AuthConfig {
                 required: true,
@@ -281,6 +288,7 @@ impl PeerConfig {
             web_listen: "127.0.0.1:0".into(),
             state_file: self.state_dir.join("local.json"),
             modprobe: self.modprobe,
+            auto_authorize: self.auto_authorize,
             handshake_timeout_secs: self.handshake_timeout_secs,
             max_sessions: self.max_sessions,
             session_poll_secs: self.session_poll_secs,
@@ -386,6 +394,7 @@ token_file = "{}"
         assert_eq!(node.usbip_listen, "127.0.0.1:13240");
         assert_eq!(node.clients, ["127.0.0.1:23241", "127.0.0.1:33241"]);
         assert_eq!(node.state_file, dir.path().join("local.json"));
+        assert!(node.auto_authorize);
 
         let client = cfg.client_config();
         assert_eq!(client.listen, "127.0.0.1:13241");
@@ -409,6 +418,7 @@ token_file = "{}"
             peers: vec!["10.8.0.1:3241".into()],
             state_dir: dir.path().join("state"),
             auto_approve: false,
+            auto_authorize: false,
             offline_grace_secs: 7,
             auth: AuthConfig {
                 required: true,
@@ -430,6 +440,7 @@ token_file = "{}"
         assert_eq!(loaded.peer_id(), "mesin-b");
         assert_eq!(loaded.peers, ["10.8.0.1:3241"]);
         assert!(!loaded.auto_approve);
+        assert!(!loaded.auto_authorize);
         assert_eq!(loaded.offline_grace_secs, 7);
         assert_eq!(
             loaded.auth.token_file.as_deref(),

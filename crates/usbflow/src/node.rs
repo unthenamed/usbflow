@@ -119,6 +119,7 @@ impl NodeDaemon {
             Sysfs::new(),
             cfg.state_file.clone(),
             cfg.modprobe,
+            cfg.auto_authorize,
         )?);
         ports.apply_config_clients(cfg.clients.clone())?;
 

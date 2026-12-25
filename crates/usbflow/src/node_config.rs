@@ -51,6 +51,10 @@ pub struct NodeConfig {
     #[serde(default = "default_true")]
     pub modprobe: bool,
 
+    /// Authorize devices after `usbip-host` binds them (USBGuard/ADB handoff).
+    #[serde(default = "default_true")]
+    pub auto_authorize: bool,
+
     #[serde(default = "default_timeout")]
     pub handshake_timeout_secs: u64,
 
@@ -79,6 +83,7 @@ impl Default for NodeConfig {
             web_listen: default_node_web(),
             state_file: default_node_state(),
             modprobe: true,
+            auto_authorize: true,
             handshake_timeout_secs: default_timeout(),
             max_sessions: default_max_sessions(),
             session_poll_secs: default_poll(),
@@ -194,6 +199,7 @@ impl NodeConfig {
             auto_bind: false,
             auto_unbind: false,
             modprobe: self.modprobe,
+            auto_authorize: self.auto_authorize,
             handshake_timeout_secs: self.handshake_timeout_secs,
             max_sessions: self.max_sessions,
             session_poll_secs: self.session_poll_secs,

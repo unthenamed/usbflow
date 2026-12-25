@@ -7,7 +7,7 @@
   ![Rust](https://img.shields.io/badge/Rust-1.75%2B-818CF8?style=flat-square&logo=rust&logoColor=white)
   ![Linux](https://img.shields.io/badge/Linux-usbip--host%20%2B%20vhci--hcd-0EA5E9?style=flat-square&logo=linux&logoColor=white)
   ![USB/IP](https://img.shields.io/badge/USB%2FIP-v1.1.1-C084FC?style=flat-square)
-  ![Tests](https://img.shields.io/badge/tests-82%20passing-22C55E?style=flat-square)
+  ![Tests](https://img.shields.io/badge/tests-83%20passing-22C55E?style=flat-square)
 
   <h3>Forward USB device antar mesin Linux secara realtime — seolah dicolok langsung.</h3>
 
@@ -117,8 +117,8 @@ sudo usbflow tui
 
 1. Jika `/etc/usbflow/peer.toml` belum ada, TUI langsung terbuka di layar **Pengaturan** (tab `[3] Atur`).
 2. Pilih baris dengan `↑`/`↓` atau `j`/`k`, tekan `Enter`/`Space` untuk mengubah:
-   - `Peer ID`, `Nama`, `USB/IP listen`, `Advertise`, `Kontrol listen`, `Peer tujuan`, `Web listen`, `State dir`
-   - `Auto-approve`, `Auto-attach`, `Offline grace`, `Retry`, `Handshake timeout`, `Max sessions`, `Poll sesi`, `modprobe`, `Log level`
+   - `Peer ID`, `Nama`, `USB/IP listen`, `Advertise`, `Control listen`, `Peer tujuan`, `Web listen`, `State dir`
+   - `Auto-approve`, `Auto-attach`, `Offline grace`, `Retry`, `Handshake timeout`, `Max sessions`, `Poll sesi`, `Modprobe`, `Auto-authorize (USBGuard)`, `Log level`
    - `Auth wajib`, `Auth token`, `Auth token file`, `Token min len`
 3. Tekan `s` untuk validasi dan menyimpan ke `peer.toml` (mode `0600`). Untuk config default `/etc/usbflow/peer.toml`, TUI otomatis meng-*enable* lalu start/restart service `usbflow-peer` sehingga perubahan langsung berlaku. Jika config belum valid (mis. file token belum ada), config tetap tersimpan tetapi daemon tidak dijalankan dan errornya ditampilkan di TUI.
 4. Di layar Pengaturan, `p` menjalankan ulang/start service, `x` menghentikan service, `g` membuat token file acak, dan `c` menyalin token ke clipboard terminal. `p`/`x` hanya mengelola config default `/etc/usbflow/peer.toml`; simpan perubahan dengan `s` sebelum menekan `p`.
@@ -185,7 +185,7 @@ Semua perintah menerima `--config <path>` (default `/etc/usbflow/peer.toml`, env
 
 ## TUI
 
-`usbflow tui` adalah **client HTTP** ke dashboard peer (`/send/api/...` dan `/receive/api/...`) sekaligus editor config lokal. Untuk config default `/etc/usbflow/peer.toml`, TUI juga mengontrol service systemd `usbflow-peer`; TUI sendiri tidak menulis sysfs secara langsung.
+`usbflow tui` adalah **client HTTP** ke dashboard peer (`/send/api/...` dan `/receive/api/...`) sekaligus editor config lokal. Tampilannya ringkas dalam tiga layar — **Kirim**, **Terima**, dan **Atur** — dengan tabel status yang diringkas dan semua setelan tetap bisa diubah. Untuk config default `/etc/usbflow/peer.toml`, TUI juga mengontrol service systemd `usbflow-peer`; TUI sendiri tidak menulis sysfs secara langsung.
 
 ```bash
 sudo usbflow tui                         # config default /etc/usbflow/peer.toml
@@ -205,7 +205,6 @@ usbflow tui --refresh-ms 300
 | Global | `Tab` / `Shift-Tab` | Pindah fokus panel (layar Kirim/Terima) |
 | Global | `↑` `↓` atau `j` `k` | Pindah pilihan |
 | Global | `r` | Segarkan sekarang (polling latar juga berjalan) |
-| Global | `t` | Toggle `auto_approve` peer |
 | Global | `?` | Bantuan; `q` / `Ctrl-C` keluar |
 | Pengaturan | `Enter` / `Space` | Ubah setelan atau toggle on/off |
 | Pengaturan | `↑` `↓` / `j` `k` | Pindah baris setelan |
@@ -308,7 +307,10 @@ Pilihan solusi:
   bind. Setelah bind berhasil, usbflow otomatis memanggil
   `usbguard allow-device via-port "<busid>"`; bila CLI/daemon USBGuard tidak
   tersedia, usbflow menulis `authorized=1` ke sysfs lalu memverifikasinya.
-  Hanya device pada port yang di-enable di usbflow yang diotorisasi.
+  Hanya device pada port yang di-enable di usbflow yang diotorisasi. Perilaku
+  ini bisa dimatikan lewat setelan `Auto-authorize (USBGuard)` di layar
+  **Atur** TUI (atau `auto_authorize = false` di `peer.toml`) bila Anda ingin
+  mengatur otorisasi sepenuhnya sendiri.
 
   Contoh aturan di `/etc/usbguard/rules.conf` (gabungkan dengan aturan yang
   sudah ada; jangan menimpa kebijakan yang sedang dipakai):

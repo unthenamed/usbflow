@@ -52,6 +52,7 @@ pub struct PortManager {
     sysfs: Sysfs,
     state_path: PathBuf,
     modprobe: bool,
+    auto_authorize: bool,
     ops: Mutex<()>,
     inner: Mutex<Inner>,
     version: AtomicU64,
@@ -59,12 +60,18 @@ pub struct PortManager {
 }
 
 impl PortManager {
-    pub fn new(sysfs: Sysfs, state_path: PathBuf, modprobe: bool) -> Result<Self> {
+    pub fn new(
+        sysfs: Sysfs,
+        state_path: PathBuf,
+        modprobe: bool,
+        auto_authorize: bool,
+    ) -> Result<Self> {
         let state: NodeState = load_or_default(&state_path)?;
         Ok(Self {
             sysfs,
             state_path,
             modprobe,
+            auto_authorize,
             ops: Mutex::new(()),
             inner: Mutex::new(Inner {
                 state,
@@ -286,7 +293,7 @@ impl PortManager {
         export::arm(&self.sysfs, busid)?;
         if let Some(dev) = dev {
             if dev.driver.as_deref() != Some(USBIP_HOST_DRIVER) {
-                export::bind(&self.sysfs, busid, self.modprobe)
+                export::bind(&self.sysfs, busid, self.modprobe, self.auto_authorize)
                     .with_context(|| format!("cannot claim {busid} for usbip-host"))?;
             }
         }
@@ -376,7 +383,7 @@ impl PortManager {
                 continue;
             }
             if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
-                if dev.authorized == Some(false) {
+                if self.auto_authorize && dev.authorized == Some(false) {
                     let should_try = self
                         .lock()
                         .last_bind
@@ -425,7 +432,7 @@ impl PortManager {
             }
             self.lock().last_bind.insert(busid.clone(), Instant::now());
 
-            match export::bind(&self.sysfs, &busid, self.modprobe) {
+            match export::bind(&self.sysfs, &busid, self.modprobe, self.auto_authorize) {
                 Ok(info) => {
                     tracing::info!(
                         %busid,
@@ -682,7 +689,8 @@ mod tests {
     fn config_peers_apply_without_losing_runtime_additions() {
         let root = tempfile::tempdir().unwrap();
         let state_path = root.path().join("local.json");
-        let manager = PortManager::new(Sysfs::with_root(root.path()), state_path, false).unwrap();
+        let manager =
+            PortManager::new(Sysfs::with_root(root.path()), state_path, false, true).unwrap();
         manager
             .apply_config_clients(vec!["10.0.0.1:3241".into()])
             .unwrap();
@@ -702,7 +710,8 @@ mod tests {
         fs::create_dir_all(&host).unwrap();
         fs::write(host.join("match_busid"), "").unwrap();
         let state_path = root.path().join("state.json");
-        let manager = PortManager::new(Sysfs::with_root(root.path()), state_path, false).unwrap();
+        let manager =
+            PortManager::new(Sysfs::with_root(root.path()), state_path, false, true).unwrap();
 
         manager.set_enabled("1-4", true).unwrap();
         assert!(manager.is_enabled("1-4"));

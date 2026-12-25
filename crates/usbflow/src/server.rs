@@ -143,7 +143,12 @@ impl Server {
                 continue;
             }
             let _guard = self.device_ops.lock().unwrap_or_else(|e| e.into_inner());
-            match export::bind(&self.sysfs, busid, self.cfg.modprobe) {
+            match export::bind(
+                &self.sysfs,
+                busid,
+                self.cfg.modprobe,
+                self.cfg.auto_authorize,
+            ) {
                 Ok(info) => {
                     let record = ExportRecord {
                         original_driver: info.original_driver.clone(),
@@ -443,7 +448,12 @@ impl Server {
                 stream.flush().ok();
                 return Ok(());
             }
-            match export::bind(&self.sysfs, &busid, self.cfg.modprobe) {
+            match export::bind(
+                &self.sysfs,
+                &busid,
+                self.cfg.modprobe,
+                self.cfg.auto_authorize,
+            ) {
                 Ok(info) => {
                     let record = ExportRecord {
                         original_driver: info.original_driver,

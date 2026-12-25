@@ -103,7 +103,15 @@ pub fn is_armed(sysfs: &Sysfs, busid: &str) -> bool {
 }
 
 /// Bind `busid` to `usbip-host`, unbinding its current driver first.
-pub fn bind(sysfs: &Sysfs, busid: &str, allow_modprobe: bool) -> Result<BindInfo> {
+///
+/// When `auto_authorize` is enabled, an unauthorized device is authorized only
+/// after `usbip-host` owns it, so the generic USB driver never configures it.
+pub fn bind(
+    sysfs: &Sysfs,
+    busid: &str,
+    allow_modprobe: bool,
+    auto_authorize: bool,
+) -> Result<BindInfo> {
     let _guard = export_lock();
     if !is_safe_busid(busid) {
         bail!("invalid busid {busid:?}");
@@ -119,8 +127,10 @@ pub fn bind(sysfs: &Sysfs, busid: &str, allow_modprobe: bool) -> Result<BindInfo
         bail!("refusing to export the hub {busid}");
     }
     if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
-        ensure_authorized_locked(sysfs, busid)
-            .with_context(|| format!("cannot authorize {busid} after binding usbip-host"))?;
+        if auto_authorize {
+            ensure_authorized_locked(sysfs, busid)
+                .with_context(|| format!("cannot authorize {busid} after binding usbip-host"))?;
+        }
         return Ok(BindInfo {
             busid: busid.to_string(),
             original_driver: None,
@@ -227,10 +237,12 @@ pub fn bind(sysfs: &Sysfs, busid: &str, allow_modprobe: bool) -> Result<BindInfo
         );
     }
 
-    if let Err(err) = ensure_authorized_locked(sysfs, busid) {
-        force_release(sysfs, busid);
-        return Err(err)
-            .with_context(|| format!("cannot authorize {busid} after binding usbip-host"));
+    if auto_authorize {
+        if let Err(err) = ensure_authorized_locked(sysfs, busid) {
+            force_release(sysfs, busid);
+            return Err(err)
+                .with_context(|| format!("cannot authorize {busid} after binding usbip-host"));
+        }
     }
 
     tracing::info!(busid, previous_driver = ?original_driver, "device exported");
@@ -553,7 +565,7 @@ mod tests {
         std::fs::write(dev.join("idVendor"), "0627\n").unwrap();
         std::fs::write(dev.join("idProduct"), "0001\n").unwrap();
         let sysfs = Sysfs::with_root(&root);
-        let err = bind(&sysfs, "3-1", false).unwrap_err();
+        let err = bind(&sysfs, "3-1", false, true).unwrap_err();
         assert!(format!("{err:#}").contains("virtual"));
     }
 
@@ -639,6 +651,18 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(tmp.path().join("bus/usb/devices/1-2/authorized")).unwrap(),
             "1\n"
+        );
+    }
+
+    #[test]
+    fn auto_authorize_can_be_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = fake_bound_device(tmp.path(), Some("0\n"));
+        let info = bind(&sysfs, "1-2", false, false).unwrap();
+        assert!(info.already_bound);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("bus/usb/devices/1-2/authorized")).unwrap(),
+            "0\n"
         );
     }
 }
