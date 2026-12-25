@@ -1,0 +1,216 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 660" role="img" aria-label="Arsitektur usbflow: dua peer simetris terhubung lewat WireGuard atau Tailscale">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#060A14"/>
+      <stop offset="0.52" stop-color="#0A1122"/>
+      <stop offset="1" stop-color="#120F2B"/>
+    </linearGradient>
+    <linearGradient id="cardA" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0E1A30"/>
+      <stop offset="1" stop-color="#0A1222"/>
+    </linearGradient>
+    <linearGradient id="cardB" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#15142F"/>
+      <stop offset="1" stop-color="#0C1024"/>
+    </linearGradient>
+    <linearGradient id="cyanViolet" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22D3EE"/>
+      <stop offset="0.5" stop-color="#818CF8"/>
+      <stop offset="1" stop-color="#C084FC"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#67E8F9"/>
+      <stop offset="1" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="violetGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#E9D5FF"/>
+      <stop offset="1" stop-color="#C084FC"/>
+    </linearGradient>
+    <radialGradient id="glowA" cx="0.1" cy="0.15" r="0.65">
+      <stop offset="0" stop-color="#22D3EE" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#22D3EE" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowB" cx="0.92" cy="0.88" r="0.65">
+      <stop offset="0" stop-color="#A855F7" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#A855F7" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="cardShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+    <pattern id="dots" width="26" height="26" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#94A3B8" opacity="0.12"/>
+    </pattern>
+    <clipPath id="frame">
+      <rect width="1320" height="660" rx="28"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <rect width="1320" height="660" fill="url(#bg)"/>
+    <rect width="1320" height="660" fill="url(#dots)"/>
+    <rect width="1320" height="660" fill="url(#glowA)"/>
+    <rect width="1320" height="660" fill="url(#glowB)"/>
+  </g>
+
+  <text x="46" y="46" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="23" font-weight="750" fill="#F8FAFC">Arsitektur simetris</text>
+  <text x="46" y="70" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#94A3B8">Setiap instance bisa mengirim dan menerima port USB sekaligus.</text>
+
+  <!-- Peer cards -->
+  <g filter="url(#cardShadow)">
+    <rect x="44" y="88" width="520" height="516" rx="26" fill="url(#cardA)" stroke="#22D3EE" stroke-opacity="0.34" stroke-width="2"/>
+    <rect x="756" y="88" width="520" height="516" rx="26" fill="url(#cardB)" stroke="#C084FC" stroke-opacity="0.34" stroke-width="2"/>
+  </g>
+
+  <!-- Peer headers -->
+  <circle cx="78" cy="120" r="7" fill="#22D3EE"/>
+  <text x="96" y="126" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="750" fill="#CFFAFE">PEER A</text>
+  <text x="172" y="126" font-family="'JetBrains Mono', monospace" font-size="12" fill="#7DD3FC" opacity="0.82">laptop / mesin sumber</text>
+  <line x1="72" y1="144" x2="536" y2="144" stroke="#67E8F9" stroke-opacity="0.18"/>
+
+  <circle cx="790" cy="120" r="7" fill="#C084FC"/>
+  <text x="808" y="126" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="750" fill="#F3E8FF">PEER B</text>
+  <text x="884" y="126" font-family="'JetBrains Mono', monospace" font-size="12" fill="#D8B4FE" opacity="0.82">VPS / mesin tujuan</text>
+  <line x1="784" y1="144" x2="1248" y2="144" stroke="#D8B4FE" stroke-opacity="0.18"/>
+
+  <!-- Peer A internals -->
+  <g font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <!-- USB device -->
+    <rect x="72" y="164" width="464" height="82" rx="16" fill="#0B1628" stroke="#22D3EE" stroke-opacity="0.28"/>
+    <rect x="90" y="184" width="42" height="42" rx="11" fill="#083344" stroke="#22D3EE" stroke-opacity="0.5"/>
+    <path d="M111 213 V195 M111 212 C111 204 102 203 98 199 V194 M111 212 C111 204 120 203 124 199 V194" fill="none" stroke="#67E8F9" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="111" cy="216" r="3.2" fill="#67E8F9"/>
+    <text x="150" y="198" font-size="16" font-weight="700" fill="#F1F5F9">Device USB fisik</text>
+    <text x="150" y="221" font-family="'JetBrains Mono', monospace" font-size="12" fill="#94A3B8">busid 1-2 · vid:pid</text>
+
+    <!-- usbip-host -->
+    <rect x="72" y="288" width="464" height="82" rx="16" fill="#0B1628" stroke="#38BDF8" stroke-opacity="0.38"/>
+    <rect x="90" y="307" width="42" height="42" rx="11" fill="#082F49" stroke="#38BDF8" stroke-opacity="0.52"/>
+    <path d="M100 336 L108 312 L120 330 L111 330 L116 344 L103 344 L108 330 Z" fill="none" stroke="#7DD3FC" stroke-width="2.4" stroke-linejoin="round"/>
+    <text x="150" y="321" font-family="'JetBrains Mono', monospace" font-size="16" font-weight="700" fill="#E0F2FE">usbip-host</text>
+    <text x="150" y="345" font-size="13" fill="#94A3B8">bind / unbind · match_busid</text>
+    <rect x="448" y="305" width="72" height="23" rx="11.5" fill="#0C4A6E" fill-opacity="0.6"/>
+    <text x="484" y="321" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#7DD3FC">KERNEL</text>
+
+    <!-- usbflow userspace -->
+    <rect x="72" y="412" width="464" height="108" rx="16" fill="#0E1930" stroke="#818CF8" stroke-opacity="0.5"/>
+    <text x="96" y="442" font-family="'JetBrains Mono', monospace" font-size="16" font-weight="700" fill="#EEF2FF">usbflow</text>
+    <text x="176" y="442" font-size="14" font-weight="600" fill="#A5B4FC">· Rust control plane</text>
+    <rect x="438" y="424" width="82" height="23" rx="11.5" fill="#1E1B4B" fill-opacity="0.8"/>
+    <text x="479" y="440" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#C7D2FE">USERSPACE</text>
+    <g font-family="'JetBrains Mono', monospace" font-size="11.5" fill="#BEE8FF">
+      <rect x="96" y="462" width="119" height="34" rx="9" fill="#0B2239" stroke="#22D3EE" stroke-opacity="0.28"/>
+      <text x="155" y="484" text-anchor="middle">PortManager</text>
+      <rect x="225" y="462" width="131" height="34" rx="9" fill="#0B2239" stroke="#22D3EE" stroke-opacity="0.28"/>
+      <text x="290" y="484" text-anchor="middle">USB/IP server</text>
+      <rect x="366" y="462" width="146" height="34" rx="9" fill="#151A3B" stroke="#818CF8" stroke-opacity="0.36"/>
+      <text x="439" y="484" text-anchor="middle">Control link</text>
+    </g>
+
+    <!-- TUI / web -->
+    <rect x="72" y="542" width="464" height="42" rx="13" fill="#0A1222" stroke="#64748B" stroke-opacity="0.3"/>
+    <text x="96" y="568" font-size="13" font-weight="600" fill="#CBD5E1">TUI</text>
+    <text x="138" y="568" font-size="13" fill="#64748B">+</text>
+    <text x="158" y="568" font-size="13" font-weight="600" fill="#CBD5E1">Dashboard web</text>
+    <text x="516" y="568" text-anchor="end" font-family="'JetBrains Mono', monospace" font-size="11.5" fill="#7DD3FC">127.0.0.1:8080</text>
+  </g>
+
+  <!-- Peer B internals -->
+  <g font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <!-- Remote native device -->
+    <rect x="784" y="164" width="464" height="82" rx="16" fill="#120F2A" stroke="#C084FC" stroke-opacity="0.3"/>
+    <rect x="802" y="184" width="42" height="42" rx="11" fill="#2E1065" stroke="#C084FC" stroke-opacity="0.55"/>
+    <rect x="813" y="196" width="20" height="18" rx="4" fill="none" stroke="#E9D5FF" stroke-width="2.6"/>
+    <path d="M818 204 H828 M822 200 V208" stroke="#E9D5FF" stroke-width="2.6" stroke-linecap="round"/>
+    <text x="862" y="198" font-size="16" font-weight="700" fill="#F5F3FF">Device USB native</text>
+    <text x="862" y="221" font-family="'JetBrains Mono', monospace" font-size="12" fill="#B4A7D6">/dev/bus/usb/003/002</text>
+
+    <!-- vhci-hcd -->
+    <rect x="784" y="288" width="464" height="82" rx="16" fill="#120F2A" stroke="#C084FC" stroke-opacity="0.42"/>
+    <rect x="802" y="307" width="42" height="42" rx="11" fill="#2E1065" stroke="#C084FC" stroke-opacity="0.55"/>
+    <path d="M812 328 H834 M823 317 V339 M812 328 C817 328 819 321 823 317" fill="none" stroke="#E9D5FF" stroke-width="2.6" stroke-linecap="round"/>
+    <circle cx="823" cy="317" r="3.2" fill="#E9D5FF"/>
+    <text x="862" y="321" font-family="'JetBrains Mono', monospace" font-size="16" font-weight="700" fill="#F3E8FF">vhci-hcd</text>
+    <text x="862" y="345" font-size="13" fill="#A7A3C4">attach sockfd · vhci port</text>
+    <rect x="1160" y="305" width="72" height="23" rx="11.5" fill="#3B0764" fill-opacity="0.75"/>
+    <text x="1196" y="321" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#D8B4FE">KERNEL</text>
+
+    <!-- usbflow userspace -->
+    <rect x="784" y="412" width="464" height="108" rx="16" fill="#14142F" stroke="#A78BFA" stroke-opacity="0.5"/>
+    <text x="808" y="442" font-family="'JetBrains Mono', monospace" font-size="16" font-weight="700" fill="#F5F3FF">usbflow</text>
+    <text x="888" y="442" font-size="14" font-weight="600" fill="#C4B5FD">· Rust control plane</text>
+    <rect x="1150" y="424" width="82" height="23" rx="11.5" fill="#241B4D" fill-opacity="0.9"/>
+    <text x="1191" y="440" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#DDD6FE">USERSPACE</text>
+    <g font-family="'JetBrains Mono', monospace" font-size="11.5" fill="#E9D5FF">
+      <rect x="808" y="462" width="131" height="34" rx="9" fill="#1E1442" stroke="#C084FC" stroke-opacity="0.3"/>
+      <text x="873" y="484" text-anchor="middle">Control listener</text>
+      <rect x="949" y="462" width="131" height="34" rx="9" fill="#1E1442" stroke="#C084FC" stroke-opacity="0.3"/>
+      <text x="1014" y="484" text-anchor="middle">Attach manager</text>
+      <rect x="1090" y="462" width="134" height="34" rx="9" fill="#1E1442" stroke="#C084FC" stroke-opacity="0.3"/>
+      <text x="1157" y="484" text-anchor="middle">Reconnect</text>
+    </g>
+
+    <!-- TUI / web -->
+    <rect x="784" y="542" width="464" height="42" rx="13" fill="#0C1024" stroke="#64748B" stroke-opacity="0.3"/>
+    <text x="808" y="568" font-size="13" font-weight="600" fill="#CBD5E1">TUI</text>
+    <text x="850" y="568" font-size="13" fill="#64748B">+</text>
+    <text x="870" y="568" font-size="13" font-weight="600" fill="#CBD5E1">Dashboard web</text>
+    <text x="1228" y="568" text-anchor="end" font-family="'JetBrains Mono', monospace" font-size="11.5" fill="#D8B4FE">127.0.0.1:8080</text>
+  </g>
+
+  <!-- Internal vertical links A -->
+  <g fill="none" stroke="#38BDF8" stroke-width="2.6" stroke-linecap="round">
+    <path d="M304 246 V288 M304 246 L298 253 M304 246 L310 253 M304 288 L298 281 M304 288 L310 281"/>
+    <path d="M304 370 V412 M304 370 L298 377 M304 370 L310 377 M304 412 L298 405 M304 412 L310 405"/>
+  </g>
+  <text x="318" y="268" font-family="'JetBrains Mono', monospace" font-size="10.5" fill="#7DD3FC">export</text>
+  <text x="318" y="396" font-family="'JetBrains Mono', monospace" font-size="10.5" fill="#93C5FD">sysfs</text>
+
+  <!-- Internal vertical links B -->
+  <g fill="none" stroke="#C084FC" stroke-width="2.6" stroke-linecap="round">
+    <path d="M1016 246 V288 M1016 246 L1010 253 M1016 246 L1022 253 M1016 288 L1010 281 M1016 288 L1022 281"/>
+    <path d="M1016 370 V412 M1016 370 L1010 377 M1016 370 L1022 377 M1016 412 L1010 405 M1016 412 L1022 405"/>
+  </g>
+  <text x="1030" y="268" font-family="'JetBrains Mono', monospace" font-size="10.5" fill="#D8B4FE">native</text>
+  <text x="1030" y="396" font-family="'JetBrains Mono', monospace" font-size="10.5" fill="#D8B4FE">attach</text>
+
+  <!-- Tunnel capsule -->
+  <rect x="580" y="170" width="160" height="378" rx="26" fill="#FFFFFF" fill-opacity="0.025" stroke="#818CF8" stroke-opacity="0.35" stroke-dasharray="7 8"/>
+  <g fill="none" stroke="#A5B4FC" stroke-width="2.4" stroke-linecap="round">
+    <rect x="644" y="188" width="32" height="24" rx="6"/>
+    <path d="M651 188 V182 A9 9 0 0 1 669 182 V188"/>
+    <circle cx="660" cy="200" r="3" fill="#A5B4FC"/>
+  </g>
+  <text x="660" y="238" text-anchor="middle" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#C7D2FE">WireGuard /</text>
+  <text x="660" y="257" text-anchor="middle" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#C7D2FE">Tailscale</text>
+
+  <!-- Data plane link -->
+  <g filter="url(#glow)">
+    <path d="M576 318 H744" fill="none" stroke="url(#cyanViolet)" stroke-width="5" stroke-linecap="round"/>
+  </g>
+  <g fill="url(#cyanViolet)">
+    <path d="M564 318 L582 307 L582 329 Z"/>
+    <path d="M756 318 L738 307 L738 329 Z"/>
+  </g>
+  <text x="660" y="294" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="13" font-weight="700" fill="#67E8F9">USB/IP v1.1.1</text>
+  <text x="660" y="346" text-anchor="middle" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#94A3B8">data plane</text>
+
+  <!-- Control plane link -->
+  <g filter="url(#glow)">
+    <path d="M576 460 H744" fill="none" stroke="url(#cyanViolet)" stroke-width="4" stroke-linecap="round" stroke-dasharray="10 8"/>
+  </g>
+  <g fill="url(#cyanViolet)">
+    <path d="M564 460 L582 449 L582 471 Z"/>
+    <path d="M756 460 L738 449 L738 471 Z"/>
+  </g>
+  <text x="660" y="436" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="13" font-weight="700" fill="#C4B5FD">JSON control</text>
+  <text x="660" y="488" text-anchor="middle" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#94A3B8">token auth · approve</text>
+
+  <text x="660" y="636" text-anchor="middle" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">Arah A ↔ B simetris: kedua peer menjalankan sisi kirim dan terima dalam satu proses.</text>
+</svg>
