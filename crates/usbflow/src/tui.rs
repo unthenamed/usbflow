@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -372,6 +373,14 @@ struct ActionRequest {
     error_label: String,
     success: String,
 }
+
+enum ActionJob {
+    Http(ActionRequest),
+    ApplyConfig { path: PathBuf },
+}
+
+const DAEMON_SERVICE: &str = "usbflow-peer.service";
+const SERVICE_CONFIG_PATH: &str = "/etc/usbflow/peer.toml";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -977,8 +986,8 @@ impl App {
         self.client_port_sel = clamp_index(self.client_port_sel, client_ports);
     }
 
-    fn dispatch(&mut self, tx: &Sender<ActionRequest>, request: ActionRequest) {
-        if tx.send(request).is_err() {
+    fn dispatch(&mut self, tx: &Sender<ActionJob>, request: ActionRequest) {
+        if tx.send(ActionJob::Http(request)).is_err() {
             self.set_flash("worker aksi berhenti", true);
         }
     }
@@ -986,7 +995,7 @@ impl App {
     fn handle_key(
         &mut self,
         key: KeyEvent,
-        action_tx: &Sender<ActionRequest>,
+        action_tx: &Sender<ActionJob>,
         force_node: &AtomicBool,
         force_client: &AtomicBool,
     ) -> bool {
@@ -1047,7 +1056,7 @@ impl App {
                 return false;
             }
             KeyCode::Char('s') => {
-                self.save_config();
+                self.save_config(action_tx);
                 return false;
             }
             KeyCode::Char('r') => {
@@ -1088,7 +1097,7 @@ impl App {
         false
     }
 
-    fn submit_input(&mut self, input: InputState, action_tx: &Sender<ActionRequest>) {
+    fn submit_input(&mut self, input: InputState, action_tx: &Sender<ActionJob>) {
         match input.target {
             InputTarget::AddPeer => {
                 let value = input.value.trim().to_string();
@@ -1127,14 +1136,27 @@ impl App {
         }
     }
 
-    fn save_config(&mut self) {
+    fn save_config(&mut self, action_tx: &Sender<ActionJob>) {
         match self.editor.save() {
             Ok(()) => {
-                let path = self.editor.path.display().to_string();
-                self.set_flash(
-                    format!("config disimpan ke {path} (restart daemon untuk menerapkan)"),
-                    false,
-                );
+                let path = self.editor.path.clone();
+                let display = path.display().to_string();
+                if is_service_config(&path) {
+                    self.set_flash(
+                        format!("config disimpan ke {display}; menerapkan ulang daemon..."),
+                        false,
+                    );
+                    if action_tx.send(ActionJob::ApplyConfig { path }).is_err() {
+                        self.set_flash("worker aksi berhenti; daemon tidak dijalankan", true);
+                    }
+                } else {
+                    self.set_flash(
+                        format!(
+                            "config disimpan ke {display} (config kustom: jalankan daemon dengan --config)"
+                        ),
+                        false,
+                    );
+                }
             }
             Err(err) => self.set_flash(format!("gagal menyimpan config: {err}"), true),
         }
@@ -1176,7 +1198,7 @@ impl App {
         }
     }
 
-    fn toggle_auto_approve(&mut self, action_tx: &Sender<ActionRequest>) {
+    fn toggle_auto_approve(&mut self, action_tx: &Sender<ActionJob>) {
         let Some(client) = &self.client.data else {
             let role = if self.peer { "terima" } else { "client" };
             self.set_flash(format!("data {role} belum tersedia"), true);
@@ -1200,7 +1222,7 @@ impl App {
         self.dispatch(action_tx, request);
     }
 
-    fn handle_node_key(&mut self, code: KeyCode, action_tx: &Sender<ActionRequest>) {
+    fn handle_node_key(&mut self, code: KeyCode, action_tx: &Sender<ActionJob>) {
         match self.node_panel {
             NodePanel::Ports => {
                 let len = self.node.data.as_ref().map_or(0, |node| node.ports.len());
@@ -1299,7 +1321,7 @@ impl App {
         }
     }
 
-    fn handle_client_key(&mut self, code: KeyCode, action_tx: &Sender<ActionRequest>) {
+    fn handle_client_key(&mut self, code: KeyCode, action_tx: &Sender<ActionJob>) {
         match self.client_panel {
             ClientPanel::Nodes => {
                 let len = self.client.data.as_ref().map_or(0, |c| c.nodes.len());
@@ -1423,7 +1445,7 @@ impl App {
             .and_then(|client| client.nodes.get(self.client_node_sel))
     }
 
-    fn node_action(&mut self, tx: &Sender<ActionRequest>, action: &str, label: &str) {
+    fn node_action(&mut self, tx: &Sender<ActionJob>, action: &str, label: &str) {
         let Some(node) = self.selected_client_node() else {
             let what = if self.peer { "peer" } else { "node" };
             self.set_flash(format!("tidak ada {what} terpilih"), true);
@@ -1492,16 +1514,19 @@ where
     Ok(())
 }
 
-fn spawn_action_worker(rx: Receiver<ActionRequest>, tx: Sender<Event>) -> Result<()> {
+fn spawn_action_worker(rx: Receiver<ActionJob>, tx: Sender<Event>) -> Result<()> {
     thread::Builder::new()
         .name("usbflow-tui-action".into())
         .spawn(move || {
-            while let Ok(request) = rx.recv() {
-                let result = request
-                    .endpoint
-                    .post_json(request.path, &request.body)
-                    .map(|()| request.success)
-                    .map_err(|err| format!("{}: {err:#}", request.error_label));
+            while let Ok(job) = rx.recv() {
+                let result = match job {
+                    ActionJob::Http(request) => request
+                        .endpoint
+                        .post_json(request.path, &request.body)
+                        .map(|()| request.success)
+                        .map_err(|err| format!("{}: {err:#}", request.error_label)),
+                    ActionJob::ApplyConfig { path } => apply_saved_config(&path),
+                };
                 if tx.send(Event::Action(result)).is_err() {
                     break;
                 }
@@ -1509,6 +1534,92 @@ fn spawn_action_worker(rx: Receiver<ActionRequest>, tx: Sender<Event>) -> Result
         })
         .context("cannot spawn TUI action worker")?;
     Ok(())
+}
+
+fn is_service_config(path: &Path) -> bool {
+    let service_config = Path::new(SERVICE_CONFIG_PATH);
+    if path == service_config {
+        return true;
+    }
+    match (fs::canonicalize(path), fs::canonicalize(service_config)) {
+        (Ok(path), Ok(service_config)) => path == service_config,
+        _ => false,
+    }
+}
+
+fn command_failure(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        format!("exit status {}", output.status)
+    } else {
+        stderr.to_string()
+    }
+}
+
+fn apply_saved_config(path: &Path) -> Result<String, String> {
+    if !is_service_config(path) {
+        return Ok(
+            "config kustom disimpan; jalankan daemon dengan --config untuk config ini".to_string(),
+        );
+    }
+    // Validate fully (including token/token_file) before touching a running
+    // daemon, so a half-written config cannot take down a healthy service.
+    PeerConfig::load(path).map_err(|err| {
+        format!(
+            "config disimpan, tetapi daemon belum dijalankan karena config belum valid: {err:#}"
+        )
+    })?;
+
+    let enable = Command::new("systemctl")
+        .args(["enable", DAEMON_SERVICE])
+        .output()
+        .map_err(|err| {
+            format!("config disimpan, tetapi systemctl tidak dapat dijalankan: {err}")
+        })?;
+    if !enable.status.success() {
+        return Err(format!(
+            "config disimpan, tetapi gagal enable {DAEMON_SERVICE}: {}",
+            command_failure(&enable)
+        ));
+    }
+
+    let restart = Command::new("systemctl")
+        .args(["restart", DAEMON_SERVICE])
+        .output()
+        .map_err(|err| {
+            format!("config disimpan, tetapi systemctl tidak dapat dijalankan: {err}")
+        })?;
+    if !restart.status.success() {
+        return Err(format!(
+            "config disimpan, tetapi gagal menjalankan {DAEMON_SERVICE}: {}",
+            command_failure(&restart)
+        ));
+    }
+
+    // `systemctl restart` can return before a Type=simple unit exits on a
+    // startup error; check briefly so the TUI reports a failed start.
+    let mut active = false;
+    for _ in 0..10 {
+        if Command::new("systemctl")
+            .args(["is-active", "--quiet", DAEMON_SERVICE])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+        {
+            active = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if !active {
+        return Err(format!(
+            "config disimpan, tetapi {DAEMON_SERVICE} tidak aktif; cek `journalctl -u {DAEMON_SERVICE}`"
+        ));
+    }
+    Ok(format!(
+        "config disimpan; daemon {DAEMON_SERVICE} dijalankan ulang dan aktif"
+    ))
 }
 
 struct TerminalGuard;
@@ -2269,7 +2380,7 @@ fn render_config_fields(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style(true))
-        .title(" Semua pengaturan peer — Enter/Space ubah, s simpan ");
+        .title(" Semua pengaturan peer — Enter/Space ubah, s simpan & jalankan ");
     let header = Row::new(vec!["SETELAN", "NILAI"]).style(muted().add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = CONFIG_FIELDS
         .iter()
@@ -2355,7 +2466,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             "↑↓ pilih · Space attach on/off · Tab panel · t auto-approve · ? · q keluar"
         }
         (Screen::Settings, _, _) => {
-            "↑↓ pilih · Enter/Space ubah · s simpan config · 1/2/3 layar · ? bantuan · q keluar"
+            "↑↓ pilih · Enter/Space ubah · s simpan & jalankan · 1/2/3 layar · ? bantuan · q keluar"
         }
     };
     frame.render_widget(
@@ -2393,7 +2504,7 @@ fn render_help(frame: &mut Frame, area: Rect, peer: bool) {
         Line::from(format!(
             "  1 / 2 / 3         layar {send} / {receive} / Pengaturan"
         )),
-        Line::from("  s                 simpan semua pengaturan ke file config"),
+        Line::from("  s                 simpan semua pengaturan lalu jalankan daemon"),
         Line::from("  Tab / Shift-Tab   pindah fokus panel (layar Kirim/Terima)"),
         Line::from("  ↑↓ / j k          pindah pilihan"),
         Line::from("  r                 segarkan sekarang"),
@@ -2430,7 +2541,7 @@ fn render_help(frame: &mut Frame, area: Rect, peer: bool) {
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Line::from("  Enter / Space     ubah setelan / toggle on-off"),
-        Line::from("  s                 validasi lalu simpan ke file config"),
+        Line::from("  s                 validasi, simpan, lalu start/restart daemon"),
     ];
     frame.render_widget(Clear, rect);
     let block = Block::default()
@@ -2739,6 +2850,17 @@ mod tests {
             Some(token_path.as_path())
         );
         assert_eq!(loaded.auth.min_token_len, 24);
+    }
+
+    #[test]
+    fn only_default_config_path_is_managed_by_systemd_service() {
+        assert!(is_service_config(Path::new(SERVICE_CONFIG_PATH)));
+        assert!(!is_service_config(Path::new("/tmp/peer.toml")));
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("peer.toml");
+        fs::write(&custom, "peer_id = \"x\"\n").unwrap();
+        let result = apply_saved_config(&custom).unwrap();
+        assert!(result.contains("config kustom"));
     }
 
     #[test]

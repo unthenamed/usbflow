@@ -7,7 +7,7 @@
   ![Rust](https://img.shields.io/badge/Rust-1.75%2B-818CF8?style=flat-square&logo=rust&logoColor=white)
   ![Linux](https://img.shields.io/badge/Linux-usbip--host%20%2B%20vhci--hcd-0EA5E9?style=flat-square&logo=linux&logoColor=white)
   ![USB/IP](https://img.shields.io/badge/USB%2FIP-v1.1.1-C084FC?style=flat-square)
-  ![Tests](https://img.shields.io/badge/tests-74%20passing-22C55E?style=flat-square)
+  ![Tests](https://img.shields.io/badge/tests-75%20passing-22C55E?style=flat-square)
 
   <h3>Forward USB device antar mesin Linux secara realtime — seolah dicolok langsung.</h3>
 
@@ -50,7 +50,7 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 | **Peer dua arah** | Setiap instance bisa mengirim port lokal dan menerima port remote sekaligus. |
 | **USB/IP v1.1.1** | Wire-compatible dengan `usbip` Linux; socket diserahkan ke kernel `usbip-host` + `vhci-hcd`. |
 | **Ekspor per port fisik** | Pre-arm `match_busid`, auto-klaim saat device muncul, tetap siap saat replug, driver asli dipulihkan saat port dinonaktifkan. |
-| **Konfigurasi dari TUI** | Semua field `peer.toml` dapat diubah dan disimpan dari terminal dengan validasi sebelum menulis file. |
+| **Konfigurasi dari TUI** | Semua field `peer.toml` dapat diubah dan disimpan dari terminal dengan validasi sebelum menulis file. Saat config default disimpan, TUI otomatis enable dan start/restart service `usbflow-peer`. |
 | **Dashboard gabungan** | Halaman Kirim dan Terima dalam satu endpoint HTTP, dengan API `/send/api/...` dan `/receive/api/...`. |
 | **Protokol kontrol** | Newline-delimited JSON di atas TCP, token yang sama dengan USB/IP, push state agar reattach tidak menunggu polling. |
 | **Deteksi cepat** | Uevent netlink dengan polling fallback, ditambah deteksi vhci mati dan attach ulang otomatis setelah peer restart atau sesi USB/IP putus. |
@@ -115,7 +115,7 @@ sudo usbflow tui
    - `Peer ID`, `Nama`, `USB/IP listen`, `Advertise`, `Kontrol listen`, `Peer tujuan`, `Web listen`, `State dir`
    - `Auto-approve`, `Auto-attach`, `Offline grace`, `Retry`, `Handshake timeout`, `Max sessions`, `Poll sesi`, `modprobe`, `Log level`
    - `Auth wajib`, `Auth token`, `Auth token file`, `Token min len`
-3. Tekan `s` untuk validasi dan menyimpan ke `peer.toml` (mode `0600`). Restart daemon agar perubahan berlaku.
+3. Tekan `s` untuk validasi dan menyimpan ke `peer.toml` (mode `0600`). Untuk config default `/etc/usbflow/peer.toml`, TUI otomatis meng-*enable* lalu start/restart service `usbflow-peer` sehingga perubahan langsung berlaku. Jika config belum valid (mis. file token belum ada), config tetap tersimpan tetapi daemon tidak dijalankan dan errornya ditampilkan di TUI.
 4. Keluar dengan `q`.
 
 Contoh config untuk laptop yang bertukar port dua arah dengan VPS:
@@ -140,12 +140,15 @@ Di VPS, tukar alamatnya (`10.8.0.2` sebagai listen dan `10.8.0.1:3241` di `peers
 
 ### 5. Jalankan daemon
 
-```bash
-# Foreground
-sudo usbflow --config /etc/usbflow/peer.toml
+TUI sudah otomatis meng-*enable* dan menjalankan service saat config default disimpan. Untuk menjalankan atau memeriksa secara manual:
 
-# Atau sebagai service
+```bash
+# Sebagai service
 sudo systemctl enable --now usbflow-peer
+sudo systemctl status usbflow-peer
+
+# Atau foreground
+sudo usbflow --config /etc/usbflow/peer.toml
 ```
 
 Buka dashboard melalui SSH tunnel:
@@ -188,7 +191,7 @@ usbflow tui --refresh-ms 300
 | Layar / panel | Tombol | Aksi |
 | :--- | :--- | :--- |
 | Global | `1` / `2` / `3` | Pindah layar Kirim / Terima / Pengaturan |
-| Global | `s` | Validasi dan simpan semua setelan ke file config |
+| Global | `s` | Validasi dan simpan setelan ke file config; untuk config default otomatis enable + start/restart `usbflow-peer` |
 | Global | `Tab` / `Shift-Tab` | Pindah fokus panel (layar Kirim/Terima) |
 | Global | `↑` `↓` atau `j` `k` | Pindah pilihan |
 | Global | `r` | Segarkan sekarang (polling latar juga berjalan) |

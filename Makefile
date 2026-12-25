@@ -31,9 +31,10 @@ install: build
 	@echo
 	@echo "Installed. Next:"
 	@echo "  1. sudo usbflow tui   (layar Pengaturan, isi semua setelan, tekan s untuk menyimpan $(CONFDIR)/peer.toml)"
+	@echo "     Config default: TUI otomatis enable + start/restart service usbflow-peer setelah disimpan."
 	@echo "  2. jika memakai auth.token_file: openssl rand -hex 32 | sudo tee $(CONFDIR)/token >/dev/null && sudo chmod 600 $(CONFDIR)/token"
 	@echo "  3. sudo systemctl daemon-reload"
-	@echo "  4. sudo systemctl enable --now usbflow-peer"
+	@echo "  4. manual (opsional): sudo systemctl enable --now usbflow-peer"
 	@echo "     (foreground: sudo usbflow --config $(CONFDIR)/peer.toml)"
 
 uninstall:
