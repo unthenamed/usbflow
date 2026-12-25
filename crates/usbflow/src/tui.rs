@@ -35,13 +35,15 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::client::Endpoint;
-use crate::config::{parse_toml, DEFAULT_MIN_TOKEN_LEN};
+use crate::config::{parse_toml, AuthConfig, DEFAULT_MIN_TOKEN_LEN};
 use crate::control::PortState;
 use crate::peer_config::PeerConfig;
+use crate::system;
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(1500);
 const POST_TIMEOUT: Duration = Duration::from_secs(5);
 const FLASH_SECS: u64 = 8;
+const SERVICE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct TuiOptions {
     pub node_url: String,
@@ -364,6 +366,8 @@ enum Event {
     Node(Result<NodeSnapshot, String>),
     Client(Result<ClientSnapshot, String>),
     Action(Result<String, String>),
+    Service(Result<String, String>),
+    Clipboard(Result<String, String>),
 }
 
 struct ActionRequest {
@@ -376,7 +380,24 @@ struct ActionRequest {
 
 enum ActionJob {
     Http(ActionRequest),
-    ApplyConfig { path: PathBuf },
+    ApplyConfig {
+        path: PathBuf,
+    },
+    StartDaemon {
+        path: PathBuf,
+    },
+    StopDaemon {
+        path: PathBuf,
+    },
+    ServiceStatus,
+    GenerateToken {
+        path: PathBuf,
+        config_path: PathBuf,
+        min_len: usize,
+    },
+    CopyToken {
+        auth: AuthConfig,
+    },
 }
 
 const DAEMON_SERVICE: &str = "usbflow-peer.service";
@@ -903,6 +924,8 @@ struct App {
     input: Option<InputState>,
     help: bool,
     flash: Option<Flash>,
+    service_status: Option<String>,
+    confirm_token_overwrite: Option<PathBuf>,
 }
 
 impl App {
@@ -933,6 +956,8 @@ impl App {
             input: None,
             help: false,
             flash: None,
+            service_status: None,
+            confirm_token_overwrite: None,
         }
     }
 
@@ -952,6 +977,20 @@ impl App {
             Event::Client(Err(err)) => self.client.error = Some(err),
             Event::Action(Ok(message)) => self.set_flash(message, false),
             Event::Action(Err(message)) => self.set_flash(message, true),
+            Event::Service(Ok(status)) => self.service_status = Some(status),
+            Event::Service(Err(_)) => {
+                self.service_status = Some("daemon: tidak diketahui".into());
+            }
+            Event::Clipboard(Ok(token)) => match write_clipboard(&token) {
+                Ok(()) => self.set_flash(
+                    "token disalin ke clipboard terminal (OSC 52); tempel di peer lain",
+                    false,
+                ),
+                Err(err) => {
+                    self.set_flash(format!("gagal menyalin token ke clipboard: {err}"), true)
+                }
+            },
+            Event::Clipboard(Err(message)) => self.set_flash(message, true),
         }
     }
 
@@ -1002,6 +1041,15 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Char('c') && ctrl {
             return true;
+        }
+        let keep_overwrite_confirmation = self.screen == Screen::Settings
+            && self.input.is_none()
+            && !self.help
+            && !ctrl
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && key.code == KeyCode::Char('g');
+        if !keep_overwrite_confirmation {
+            self.confirm_token_overwrite = None;
         }
 
         if self.help {
@@ -1092,7 +1140,7 @@ impl App {
         match self.screen {
             Screen::Node => self.handle_node_key(code, action_tx),
             Screen::Client => self.handle_client_key(code, action_tx),
-            Screen::Settings => self.handle_settings_key(code),
+            Screen::Settings => self.handle_settings_key(code, action_tx),
         }
         false
     }
@@ -1162,9 +1210,112 @@ impl App {
         }
     }
 
-    fn handle_settings_key(&mut self, code: KeyCode) {
+    fn start_daemon(&mut self, action_tx: &Sender<ActionJob>) {
+        let path = self.editor.path.clone();
+        if self.editor.dirty || self.editor.load_failed {
+            self.set_flash(
+                "ada perubahan config yang belum disimpan; tekan s untuk simpan & jalankan dulu",
+                true,
+            );
+            return;
+        }
+        if !is_service_config(&path) {
+            self.set_flash(
+                "start/stop hanya untuk config default /etc/usbflow/peer.toml (service usbflow-peer)",
+                true,
+            );
+            return;
+        }
+        if action_tx.send(ActionJob::StartDaemon { path }).is_err() {
+            self.set_flash("worker aksi berhenti; daemon tidak dijalankan", true);
+        }
+    }
+
+    fn stop_daemon(&mut self, action_tx: &Sender<ActionJob>) {
+        let path = self.editor.path.clone();
+        if !is_service_config(&path) {
+            self.set_flash(
+                "start/stop hanya untuk config default /etc/usbflow/peer.toml (service usbflow-peer)",
+                true,
+            );
+            return;
+        }
+        if action_tx.send(ActionJob::StopDaemon { path }).is_err() {
+            self.set_flash("worker aksi berhenti; daemon tidak dihentikan", true);
+        }
+    }
+
+    fn generate_token_file(&mut self, action_tx: &Sender<ActionJob>) {
+        if self.editor.draft.auth.token.is_some() && self.editor.draft.auth.token_file.is_some() {
+            self.set_flash(
+                "isi hanya salah satu Auth token atau Auth token file sebelum generate",
+                true,
+            );
+            return;
+        }
+        let Some(path) = self.editor.draft.auth.token_file.clone() else {
+            let message = if self.editor.draft.auth.token.is_some() {
+                "sedang memakai Auth token inline; kosongkan field itu lalu isi Auth token file"
+            } else {
+                "isi Auth token file dulu (mis. /etc/usbflow/token) lalu tekan g"
+            };
+            self.set_flash(message, true);
+            return;
+        };
+        let config_path = self.editor.path.clone();
+        let exists = match validate_token_file_target(&path, &config_path) {
+            Ok(exists) => exists,
+            Err(err) => {
+                self.set_flash(err, true);
+                return;
+            }
+        };
+        if exists && self.confirm_token_overwrite.as_deref() != Some(path.as_path()) {
+            self.confirm_token_overwrite = Some(path.clone());
+            self.set_flash(
+                format!(
+                    "token file {} sudah ada; tekan g sekali lagi untuk menimpa dengan token baru",
+                    path.display()
+                ),
+                true,
+            );
+            return;
+        }
+        self.confirm_token_overwrite = None;
+        let min_len = self.editor.draft.auth.min_token_len;
+        if action_tx
+            .send(ActionJob::GenerateToken {
+                path,
+                config_path,
+                min_len,
+            })
+            .is_err()
+        {
+            self.set_flash("worker aksi berhenti; token tidak dibuat", true);
+        }
+    }
+
+    fn copy_token(&mut self, action_tx: &Sender<ActionJob>) {
+        let auth = self.editor.draft.auth.clone();
+        if auth.token.is_none() && auth.token_file.is_none() {
+            self.set_flash(
+                "belum ada token; isi Auth token atau generate token file dulu",
+                true,
+            );
+            return;
+        }
+        if action_tx.send(ActionJob::CopyToken { auth }).is_err() {
+            self.set_flash("worker aksi berhenti; token tidak disalin", true);
+        }
+    }
+
+    fn handle_settings_key(&mut self, code: KeyCode, action_tx: &Sender<ActionJob>) {
         let len = CONFIG_FIELDS.len();
         match code {
+            KeyCode::Char('p') => self.start_daemon(action_tx),
+            KeyCode::Char('x') => self.stop_daemon(action_tx),
+            KeyCode::Char('g') => self.generate_token_file(action_tx),
+            KeyCode::Char('c') => self.copy_token(action_tx),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.editor.selection = move_selection(self.editor.selection, len, -1);
             }
@@ -1519,15 +1670,28 @@ fn spawn_action_worker(rx: Receiver<ActionJob>, tx: Sender<Event>) -> Result<()>
         .name("usbflow-tui-action".into())
         .spawn(move || {
             while let Ok(job) = rx.recv() {
-                let result = match job {
-                    ActionJob::Http(request) => request
-                        .endpoint
-                        .post_json(request.path, &request.body)
-                        .map(|()| request.success)
-                        .map_err(|err| format!("{}: {err:#}", request.error_label)),
-                    ActionJob::ApplyConfig { path } => apply_saved_config(&path),
+                let event = match job {
+                    ActionJob::Http(request) => Event::Action(
+                        request
+                            .endpoint
+                            .post_json(request.path, &request.body)
+                            .map(|()| request.success)
+                            .map_err(|err| format!("{}: {err:#}", request.error_label)),
+                    ),
+                    ActionJob::ApplyConfig { path } => Event::Action(apply_saved_config(&path)),
+                    ActionJob::StartDaemon { path } => Event::Action(start_service_daemon(&path)),
+                    ActionJob::StopDaemon { path } => Event::Action(stop_service_daemon(&path)),
+                    ActionJob::ServiceStatus => Event::Service(service_status()),
+                    ActionJob::GenerateToken {
+                        path,
+                        config_path,
+                        min_len,
+                    } => Event::Action(generate_token_file(&path, &config_path, min_len)),
+                    ActionJob::CopyToken { auth } => {
+                        Event::Clipboard(read_token_for_clipboard(&auth))
+                    }
                 };
-                if tx.send(Event::Action(result)).is_err() {
+                if tx.send(event).is_err() {
                     break;
                 }
             }
@@ -1557,6 +1721,59 @@ fn command_failure(output: &Output) -> String {
     }
 }
 
+fn systemctl_output(args: &[&str]) -> Result<Output, String> {
+    Command::new("systemctl")
+        .args(args)
+        .output()
+        .map_err(|err| format!("systemctl tidak dapat dijalankan: {err}"))
+}
+
+fn systemctl_word(args: &[&str]) -> Result<String, String> {
+    let output = systemctl_output(args)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Some(word) = stdout.split_whitespace().next() {
+        return Ok(word.to_string());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Some(word) = stderr.split_whitespace().next() {
+        return Ok(word.to_string());
+    }
+    Ok(format!("exit {}", output.status))
+}
+
+fn ensure_service_running() -> Result<(), String> {
+    let enable = systemctl_output(&["enable", DAEMON_SERVICE])?;
+    if !enable.status.success() {
+        return Err(format!(
+            "gagal enable {DAEMON_SERVICE}: {}",
+            command_failure(&enable)
+        ));
+    }
+
+    let restart = systemctl_output(&["restart", DAEMON_SERVICE])?;
+    if !restart.status.success() {
+        return Err(format!(
+            "gagal menjalankan {DAEMON_SERVICE}: {}",
+            command_failure(&restart)
+        ));
+    }
+
+    // `systemctl restart` can return before a Type=simple unit exits on a
+    // startup error; check briefly so the TUI reports a failed start.
+    for _ in 0..10 {
+        if systemctl_output(&["is-active", "--quiet", DAEMON_SERVICE])
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!(
+        "{DAEMON_SERVICE} tidak aktif; cek `journalctl -u {DAEMON_SERVICE}`"
+    ))
+}
+
 fn apply_saved_config(path: &Path) -> Result<String, String> {
     if !is_service_config(path) {
         return Ok(
@@ -1571,55 +1788,157 @@ fn apply_saved_config(path: &Path) -> Result<String, String> {
         )
     })?;
 
-    let enable = Command::new("systemctl")
-        .args(["enable", DAEMON_SERVICE])
-        .output()
-        .map_err(|err| {
-            format!("config disimpan, tetapi systemctl tidak dapat dijalankan: {err}")
-        })?;
-    if !enable.status.success() {
-        return Err(format!(
-            "config disimpan, tetapi gagal enable {DAEMON_SERVICE}: {}",
-            command_failure(&enable)
-        ));
-    }
-
-    let restart = Command::new("systemctl")
-        .args(["restart", DAEMON_SERVICE])
-        .output()
-        .map_err(|err| {
-            format!("config disimpan, tetapi systemctl tidak dapat dijalankan: {err}")
-        })?;
-    if !restart.status.success() {
-        return Err(format!(
-            "config disimpan, tetapi gagal menjalankan {DAEMON_SERVICE}: {}",
-            command_failure(&restart)
-        ));
-    }
-
-    // `systemctl restart` can return before a Type=simple unit exits on a
-    // startup error; check briefly so the TUI reports a failed start.
-    let mut active = false;
-    for _ in 0..10 {
-        if Command::new("systemctl")
-            .args(["is-active", "--quiet", DAEMON_SERVICE])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-        {
-            active = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    if !active {
-        return Err(format!(
-            "config disimpan, tetapi {DAEMON_SERVICE} tidak aktif; cek `journalctl -u {DAEMON_SERVICE}`"
-        ));
-    }
+    ensure_service_running().map_err(|err| format!("config disimpan, tetapi {err}"))?;
     Ok(format!(
         "config disimpan; daemon {DAEMON_SERVICE} dijalankan ulang dan aktif"
     ))
+}
+
+fn start_service_daemon(path: &Path) -> Result<String, String> {
+    if !is_service_config(path) {
+        return Err(
+            "start/stop hanya untuk config default /etc/usbflow/peer.toml (service usbflow-peer)"
+                .to_string(),
+        );
+    }
+    PeerConfig::load(path).map_err(|err| {
+        format!("tidak dapat menjalankan daemon karena config belum valid: {err:#}")
+    })?;
+    ensure_service_running().map_err(|err| format!("gagal menjalankan daemon: {err}"))?;
+    Ok(format!(
+        "daemon {DAEMON_SERVICE} dijalankan ulang dan aktif"
+    ))
+}
+
+fn stop_service_daemon(path: &Path) -> Result<String, String> {
+    if !is_service_config(path) {
+        return Err(
+            "start/stop hanya untuk config default /etc/usbflow/peer.toml (service usbflow-peer)"
+                .to_string(),
+        );
+    }
+    let stop = systemctl_output(&["stop", DAEMON_SERVICE])?;
+    if !stop.status.success() {
+        return Err(format!(
+            "gagal menghentikan {DAEMON_SERVICE}: {}",
+            command_failure(&stop)
+        ));
+    }
+    Ok(format!(
+        "daemon {DAEMON_SERVICE} dihentikan (service tetap enabled; tekan p untuk start)"
+    ))
+}
+
+fn service_status() -> Result<String, String> {
+    let active = systemctl_word(&["is-active", DAEMON_SERVICE])?;
+    let enabled = systemctl_word(&["is-enabled", DAEMON_SERVICE])?;
+    if enabled == "not-found" {
+        return Ok("daemon: belum terpasang".into());
+    }
+    Ok(format!("daemon: {active} ({enabled})"))
+}
+
+fn generate_random_token(min_len: usize) -> Result<String, String> {
+    let min_len = min_len.max(DEFAULT_MIN_TOKEN_LEN);
+    if min_len > crate::auth::MAX_TOKEN_LEN {
+        return Err(format!(
+            "Token min len {min_len} melebihi batas {} byte",
+            crate::auth::MAX_TOKEN_LEN
+        ));
+    }
+    let bytes_len = min_len.div_ceil(2).max(32);
+    let mut bytes = vec![0u8; bytes_len];
+    let mut file = fs::File::open("/dev/urandom")
+        .map_err(|err| format!("tidak dapat membuka /dev/urandom: {err}"))?;
+    file.read_exact(&mut bytes)
+        .map_err(|err| format!("tidak dapat membaca /dev/urandom: {err}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn paths_alias(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn validate_token_file_target(path: &Path, config_path: &Path) -> Result<bool, String> {
+    if path.as_os_str().is_empty() {
+        return Err("path Auth token file kosong".into());
+    }
+    if paths_alias(path, config_path) {
+        return Err(format!(
+            "Auth token file tidak boleh sama dengan file config {}",
+            config_path.display()
+        ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(_) => Err(format!(
+            "token file {} bukan file biasa; pilih path file lain",
+            path.display()
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
+            "tidak dapat memeriksa token file {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn generate_token_file(path: &Path, config_path: &Path, min_len: usize) -> Result<String, String> {
+    validate_token_file_target(path, config_path)?;
+    let token = generate_random_token(min_len)?;
+    let body = format!("{token}\n");
+    system::write_file_atomic(path, body.as_bytes(), 0o600)
+        .map_err(|err| format!("gagal menulis token file {}: {err:#}", path.display()))?;
+    Ok(format!(
+        "token baru ditulis ke {} (mode 0600); tekan c untuk menyalin, lalu s untuk simpan config & jalankan",
+        path.display()
+    ))
+}
+
+fn read_token_for_clipboard(auth: &AuthConfig) -> Result<String, String> {
+    let token = auth
+        .resolved_token()
+        .map_err(|err| format!("gagal membaca token: {err:#}"))?;
+    token.ok_or_else(|| "belum ada token; isi Auth token atau generate token file dulu".into())
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn osc52_sequence(token: &str) -> Vec<u8> {
+    format!("\x1b]52;c;{}\x07", base64_encode(token.as_bytes())).into_bytes()
+}
+
+fn write_clipboard(token: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(&osc52_sequence(token))?;
+    out.flush()
 }
 
 struct TerminalGuard;
@@ -1650,6 +1969,7 @@ pub fn run(options: TuiOptions) -> Result<()> {
     let (action_tx, action_rx) = mpsc::channel();
     let force_node = Arc::new(AtomicBool::new(false));
     let force_client = Arc::new(AtomicBool::new(false));
+    let service_config = is_service_config(&options.config_path);
 
     spawn_poller(
         node_endpoint.clone(),
@@ -1672,6 +1992,10 @@ pub fn run(options: TuiOptions) -> Result<()> {
     if let Some(warning) = app.editor.warning.clone() {
         app.set_flash(warning, true);
     }
+    if service_config {
+        let _ = action_tx.send(ActionJob::ServiceStatus);
+    }
+    let mut last_service_poll = Instant::now();
     loop {
         while let Ok(event) = event_rx.try_recv() {
             let was_action = matches!(event, Event::Action(_));
@@ -1679,7 +2003,14 @@ pub fn run(options: TuiOptions) -> Result<()> {
             if was_action {
                 force_node.store(true, Ordering::Relaxed);
                 force_client.store(true, Ordering::Relaxed);
+                if service_config {
+                    let _ = action_tx.send(ActionJob::ServiceStatus);
+                }
             }
+        }
+        if service_config && last_service_poll.elapsed() >= SERVICE_POLL_INTERVAL {
+            let _ = action_tx.send(ActionJob::ServiceStatus);
+            last_service_poll = Instant::now();
         }
         terminal.draw(|frame| draw(frame, &app))?;
 
@@ -2358,22 +2689,70 @@ fn render_client_detail(frame: &mut Frame, area: Rect, app: &App, snapshot: &Cli
 fn render_settings_screen(frame: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Min(8),
+        Constraint::Min(6),
+        Constraint::Length(2),
         Constraint::Length(2),
     ])
     .split(area);
+    let service = app.service_status.as_deref().unwrap_or_else(|| {
+        if is_service_config(&app.editor.path) {
+            "daemon: memeriksa..."
+        } else {
+            "daemon: config kustom"
+        }
+    });
     render_summary_line(
         frame,
         chunks[0],
         format!(
-            "pengaturan  {}  [{}]",
+            "pengaturan  {}  [{}]  {}",
             app.editor.path.display(),
-            app.editor.status()
+            app.editor.status(),
+            service
         ),
         app.editor.warning.as_deref(),
     );
     render_config_fields(frame, chunks[1], app);
-    render_footer(frame, chunks[2], app);
+    render_settings_actions(frame, chunks[2], app);
+    render_footer(frame, chunks[3], app);
+}
+
+fn render_settings_actions(frame: &mut Frame, area: Rect, app: &App) {
+    let key_style = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let key = |label: &'static str| Span::styled(label, key_style);
+    let label = |text: &'static str| Span::styled(text, muted());
+    let lines = vec![
+        Line::from(vec![
+            Span::raw(" "),
+            key("[s]"),
+            label(" simpan & jalankan  "),
+            key("[p]"),
+            label(" start/restart daemon  "),
+            key("[x]"),
+            label(" stop daemon"),
+        ]),
+        Line::from(vec![
+            Span::raw(" "),
+            key("[g]"),
+            label(" generate token file  "),
+            key("[c]"),
+            label(" copy token  "),
+            Span::styled(
+                if app.editor.draft.auth.token_file.is_some() {
+                    "mode: token file"
+                } else if app.editor.draft.auth.token.is_some() {
+                    "mode: token inline"
+                } else {
+                    "token belum diset"
+                },
+                muted(),
+            ),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_config_fields(frame: &mut Frame, area: Rect, app: &App) {
@@ -2466,7 +2845,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             "↑↓ pilih · Space attach on/off · Tab panel · t auto-approve · ? · q keluar"
         }
         (Screen::Settings, _, _) => {
-            "↑↓ pilih · Enter/Space ubah · s simpan & jalankan · 1/2/3 layar · ? bantuan · q keluar"
+            "↑↓ pilih · Enter/Space ubah · 1/2/3 layar · r segar · ? bantuan · q keluar"
         }
     };
     frame.render_widget(
@@ -2492,56 +2871,41 @@ fn render_help(frame: &mut Frame, area: Rect, peer: bool) {
     let receive = if peer { "Terima" } else { "Client" };
     let target = if peer { "Peer tujuan" } else { "Client" };
     let remote = if peer { "peer" } else { "node" };
-    let width = area.width.saturating_sub(4).clamp(40, 82);
-    let height = area.height.saturating_sub(2).clamp(10, 28);
+    let width = area.width.saturating_sub(4).clamp(40, 86);
+    let height = area.height.saturating_sub(2).clamp(10, 32);
     let rect = centered_rect(area, width, height);
     let lines = vec![
         Line::from(Span::styled(
             "Global",
             Style::default().add_modifier(Modifier::BOLD),
         )),
-        Line::from("  q / Ctrl-C        keluar"),
-        Line::from(format!(
-            "  1 / 2 / 3         layar {send} / {receive} / Pengaturan"
-        )),
-        Line::from("  s                 simpan semua pengaturan lalu jalankan daemon"),
-        Line::from("  Tab / Shift-Tab   pindah fokus panel (layar Kirim/Terima)"),
-        Line::from("  ↑↓ / j k          pindah pilihan"),
-        Line::from("  r                 segarkan sekarang"),
-        Line::from("  t                 toggle auto-approve peer"),
-        Line::from("  ?                 tutup bantuan"),
+        Line::from("  q / Ctrl-C keluar · 1 / 2 / 3 pindah layar · ? bantuan"),
+        Line::from("  r segarkan sekarang · t toggle auto-approve peer"),
         Line::from(""),
         Line::from(Span::styled(
             format!("Layar {send}"),
             Style::default().add_modifier(Modifier::BOLD),
         )),
-        Line::from("  Port: Space/Enter      aktif/nonaktifkan ekspor port"),
-        Line::from(format!("  {target}: a              tambah endpoint")),
-        Line::from(format!(
-            "  {target}: d / Delete     hapus endpoint terpilih"
-        )),
+        Line::from("  Port: Space / Enter       aktif/nonaktifkan ekspor port"),
+        Line::from(format!("  {target}: a tambah · d / Delete hapus endpoint")),
         Line::from(""),
         Line::from(Span::styled(
             format!("Layar {receive}"),
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Line::from(format!(
-            "  {remote}: a / x            setujui / tolak {remote}"
+            "  {remote}: a / x setujui / tolak · Space / e on / off"
         )),
-        Line::from(format!(
-            "  {remote}: Space / e        aktif/nonaktifkan {remote}"
-        )),
-        Line::from(format!(
-            "  {remote}: d                detach semua device {remote}"
-        )),
-        Line::from("  Port: Space / Enter    aktif/nonaktifkan auto-attach port"),
+        Line::from(format!("  {remote}: d detach semua device milik {remote}")),
+        Line::from("  Port: Space / Enter       aktif/nonaktifkan auto-attach port"),
         Line::from(""),
         Line::from(Span::styled(
             "Layar Pengaturan",
             Style::default().add_modifier(Modifier::BOLD),
         )),
-        Line::from("  Enter / Space     ubah setelan / toggle on-off"),
-        Line::from("  s                 validasi, simpan, lalu start/restart daemon"),
+        Line::from("  ↑↓ / Tab pindah setelan · Enter / Space ubah atau toggle"),
+        Line::from("  s simpan & jalankan · p start/restart · x stop daemon"),
+        Line::from("  g generate token file (konfirmasi) · c salin token (OSC 52)"),
     ];
     frame.render_widget(Clear, rect);
     let block = Block::default()
@@ -2912,6 +3276,114 @@ mod tests {
             .unwrap();
         assert!(cfg.auth.token.is_none());
         assert!(cfg.auth.token_file.is_some());
+    }
+
+    #[test]
+    fn base64_and_osc52_clipboard_sequence() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(
+            base64_encode(b"0123456789abcdef"),
+            "MDEyMzQ1Njc4OWFiY2RlZg=="
+        );
+        assert_eq!(
+            osc52_sequence("0123456789abcdef"),
+            b"\x1b]52;c;MDEyMzQ1Njc4OWFiY2RlZg==\x07"
+        );
+    }
+
+    #[test]
+    fn generates_random_hex_tokens_with_requested_length() {
+        let token = generate_random_token(DEFAULT_MIN_TOKEN_LEN).unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(token
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        let longer = generate_random_token(100).unwrap();
+        assert!(longer.len() >= 100);
+        assert_eq!(longer.len() % 2, 0);
+        assert_ne!(token, generate_random_token(DEFAULT_MIN_TOKEN_LEN).unwrap());
+        assert!(generate_random_token(crate::auth::MAX_TOKEN_LEN + 1).is_err());
+    }
+
+    #[test]
+    fn generates_token_file_atomically_with_owner_only_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("token");
+        let config_path = dir.path().join("peer.toml");
+        let message = generate_token_file(&path, &config_path, 24).unwrap();
+        assert!(message.contains("mode 0600"));
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.ends_with('\n'));
+        assert!(raw.trim().len() >= 64);
+
+        let auth = AuthConfig {
+            required: true,
+            token_file: Some(path.clone()),
+            ..AuthConfig::default()
+        };
+        let resolved = auth.resolved_token().unwrap().unwrap();
+        assert_eq!(resolved, raw.trim());
+        // Replacing an existing file works without changing its permissions.
+        generate_token_file(&path, &config_path, 24).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_ne!(fs::read_to_string(&path).unwrap(), raw);
+
+        assert!(generate_token_file(&path, &path, 24).is_err());
+        let directory = dir.path().join("dir-target");
+        fs::create_dir(&directory).unwrap();
+        let err = generate_token_file(&directory, &config_path, 24).unwrap_err();
+        assert!(err.contains("bukan file biasa"));
+        assert!(directory.is_dir());
+    }
+
+    #[test]
+    fn token_generate_key_requires_overwrite_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peer.toml");
+        let editor = ConfigEditor::load(path);
+        let send = HttpEndpoint::parse("http://127.0.0.1:8080/send").unwrap();
+        let receive = HttpEndpoint::parse("http://127.0.0.1:8080/receive").unwrap();
+        let mut app = App::new(send, receive, editor);
+        assert!(matches!(app.screen, Screen::Settings));
+        let token_path = dir.path().join("token");
+        fs::write(&token_path, "0123456789abcdef0123456789abcdef\n").unwrap();
+        app.editor.draft.auth.token_file = Some(token_path.clone());
+        app.editor.draft.auth.token = None;
+
+        let (tx, rx) = mpsc::channel();
+        let force = AtomicBool::new(false);
+        let key = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE);
+        assert!(!app.handle_key(key, &tx, &force, &force));
+        assert_eq!(
+            app.confirm_token_overwrite.as_deref(),
+            Some(token_path.as_path())
+        );
+        assert!(rx.try_recv().is_err());
+
+        assert!(!app.handle_key(key, &tx, &force, &force));
+        assert!(app.confirm_token_overwrite.is_none());
+        match rx.try_recv().unwrap() {
+            ActionJob::GenerateToken {
+                path,
+                config_path,
+                min_len,
+            } => {
+                assert_eq!(path, token_path);
+                assert_eq!(config_path, app.editor.path);
+                assert_eq!(min_len, app.editor.draft.auth.min_token_len);
+            }
+            _ => panic!("expected GenerateToken job"),
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
   ![Rust](https://img.shields.io/badge/Rust-1.75%2B-818CF8?style=flat-square&logo=rust&logoColor=white)
   ![Linux](https://img.shields.io/badge/Linux-usbip--host%20%2B%20vhci--hcd-0EA5E9?style=flat-square&logo=linux&logoColor=white)
   ![USB/IP](https://img.shields.io/badge/USB%2FIP-v1.1.1-C084FC?style=flat-square)
-  ![Tests](https://img.shields.io/badge/tests-75%20passing-22C55E?style=flat-square)
+  ![Tests](https://img.shields.io/badge/tests-79%20passing-22C55E?style=flat-square)
 
   <h3>Forward USB device antar mesin Linux secara realtime — seolah dicolok langsung.</h3>
 
@@ -50,7 +50,7 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 | **Peer dua arah** | Setiap instance bisa mengirim port lokal dan menerima port remote sekaligus. |
 | **USB/IP v1.1.1** | Wire-compatible dengan `usbip` Linux; socket diserahkan ke kernel `usbip-host` + `vhci-hcd`. |
 | **Ekspor per port fisik** | Pre-arm `match_busid`, auto-klaim saat device muncul, tetap siap saat replug, driver asli dipulihkan saat port dinonaktifkan. |
-| **Konfigurasi dari TUI** | Semua field `peer.toml` dapat diubah dan disimpan dari terminal dengan validasi sebelum menulis file. Saat config default disimpan, TUI otomatis enable dan start/restart service `usbflow-peer`. |
+| **Konfigurasi dari TUI** | Semua field `peer.toml` dapat diubah dan disimpan dari terminal dengan validasi sebelum menulis file. TUI juga bisa start/restart/stop service `usbflow-peer`, generate token file acak mode `0600`, dan menyalin token ke clipboard terminal. |
 | **Dashboard gabungan** | Halaman Kirim dan Terima dalam satu endpoint HTTP, dengan API `/send/api/...` dan `/receive/api/...`. |
 | **Protokol kontrol** | Newline-delimited JSON di atas TCP, token yang sama dengan USB/IP, push state agar reattach tidak menunggu polling. |
 | **Deteksi cepat** | Uevent netlink dengan polling fallback, ditambah deteksi vhci mati dan attach ulang otomatis setelah peer restart atau sesi USB/IP putus. |
@@ -94,13 +94,18 @@ sudo make install
 
 ### 3. Siapkan token
 
-Buat token yang sama di semua peer jika memakai `token_file` (default `/etc/usbflow/token`):
+Semua peer wajib memakai token yang sama. Pilih salah satu:
+
+- **Lewat TUI (disarankan):** isi `Auth token file` (default `/etc/usbflow/token`), lalu di layar Pengaturan tekan `g` untuk membuat token acak 64 karakter mode `0600`. Tekan `c` untuk menyalin token ke clipboard terminal (OSC 52) agar bisa ditempel ke peer lain. Jika file token sudah ada, `g` meminta konfirmasi dengan menekan `g` sekali lagi sebelum menimpa.
+- **Manual:** buat file token dengan permission ketat:
 
 ```bash
 sudo install -d -m0750 /etc/usbflow
 openssl rand -hex 32 | sudo tee /etc/usbflow/token >/dev/null
 sudo chmod 600 /etc/usbflow/token
 ```
+
+Jika memilih `Auth token` inline (tanpa file), isi token panjang yang sama di semua peer lewat field `Auth token`.
 
 ### 4. Konfigurasi lewat TUI
 
@@ -116,7 +121,8 @@ sudo usbflow tui
    - `Auto-approve`, `Auto-attach`, `Offline grace`, `Retry`, `Handshake timeout`, `Max sessions`, `Poll sesi`, `modprobe`, `Log level`
    - `Auth wajib`, `Auth token`, `Auth token file`, `Token min len`
 3. Tekan `s` untuk validasi dan menyimpan ke `peer.toml` (mode `0600`). Untuk config default `/etc/usbflow/peer.toml`, TUI otomatis meng-*enable* lalu start/restart service `usbflow-peer` sehingga perubahan langsung berlaku. Jika config belum valid (mis. file token belum ada), config tetap tersimpan tetapi daemon tidak dijalankan dan errornya ditampilkan di TUI.
-4. Keluar dengan `q`.
+4. Di layar Pengaturan, `p` menjalankan ulang/start service, `x` menghentikan service, `g` membuat token file acak, dan `c` menyalin token ke clipboard terminal. `p`/`x` hanya mengelola config default `/etc/usbflow/peer.toml`; simpan perubahan dengan `s` sebelum menekan `p`.
+5. Keluar dengan `q`.
 
 Contoh config untuk laptop yang bertukar port dua arah dengan VPS:
 
@@ -140,7 +146,7 @@ Di VPS, tukar alamatnya (`10.8.0.2` sebagai listen dan `10.8.0.1:3241` di `peers
 
 ### 5. Jalankan daemon
 
-TUI sudah otomatis meng-*enable* dan menjalankan service saat config default disimpan. Untuk menjalankan atau memeriksa secara manual:
+TUI sudah otomatis meng-*enable* dan menjalankan service saat config default disimpan, dan layar Pengaturan punya tombol keyboard `p` (start/restart) serta `x` (stop). Untuk menjalankan atau memeriksa secara manual:
 
 ```bash
 # Sebagai service
@@ -179,7 +185,7 @@ Semua perintah menerima `--config <path>` (default `/etc/usbflow/peer.toml`, env
 
 ## TUI
 
-`usbflow tui` adalah **client HTTP** ke dashboard peer (`/send/api/...` dan `/receive/api/...`) sekaligus editor config lokal. TUI tidak menjalankan daemon dan tidak menyentuh sysfs secara langsung.
+`usbflow tui` adalah **client HTTP** ke dashboard peer (`/send/api/...` dan `/receive/api/...`) sekaligus editor config lokal. Untuk config default `/etc/usbflow/peer.toml`, TUI juga mengontrol service systemd `usbflow-peer`; TUI sendiri tidak menulis sysfs secara langsung.
 
 ```bash
 sudo usbflow tui                         # config default /etc/usbflow/peer.toml
@@ -192,12 +198,17 @@ usbflow tui --refresh-ms 300
 | :--- | :--- | :--- |
 | Global | `1` / `2` / `3` | Pindah layar Kirim / Terima / Pengaturan |
 | Global | `s` | Validasi dan simpan setelan ke file config; untuk config default otomatis enable + start/restart `usbflow-peer` |
+| Pengaturan | `p` | Start/restart service `usbflow-peer` (config default, setelah perubahan disimpan) |
+| Pengaturan | `x` | Stop service `usbflow-peer` (service tetap enabled) |
+| Pengaturan | `g` | Generate token acak ke `Auth token file` (mode `0600`); jika file sudah ada, tekan `g` sekali lagi untuk konfirmasi |
+| Pengaturan | `c` | Salin token aktif ke clipboard terminal lewat OSC 52 (tanpa menampilkan token di layar) |
 | Global | `Tab` / `Shift-Tab` | Pindah fokus panel (layar Kirim/Terima) |
 | Global | `↑` `↓` atau `j` `k` | Pindah pilihan |
 | Global | `r` | Segarkan sekarang (polling latar juga berjalan) |
 | Global | `t` | Toggle `auto_approve` peer |
 | Global | `?` | Bantuan; `q` / `Ctrl-C` keluar |
 | Pengaturan | `Enter` / `Space` | Ubah setelan atau toggle on/off |
+| Pengaturan | `↑` `↓` / `j` `k` | Pindah baris setelan |
 | Kirim · Port USB | `Space` / `Enter` | Aktif/nonaktifkan ekspor port fisik |
 | Kirim · Peer tujuan | `a` / `d` | Tambah endpoint peer tujuan / hapus endpoint terpilih |
 | Terima · Peer | `a` / `x` | Setujui / tolak peer |
@@ -205,7 +216,9 @@ usbflow tui --refresh-ms 300
 | Terima · Peer | `d` | Detach semua device milik peer |
 | Terima · Port | `Space` / `Enter` | Aktif/nonaktifkan auto-attach port |
 
-Header menampilkan status `online`/`offline` kedua sisi; `[3] Atur*` berarti ada perubahan config yang belum disimpan. Jika salah satu endpoint tidak dapat dihubungi, layar itu menampilkan error dan terus mencoba ulang; layar Pengaturan tetap bisa dipakai.
+Header menampilkan status `online`/`offline` kedua sisi; `[3] Atur*` berarti ada perubahan config yang belum disimpan. Baris ringkasan Pengaturan menampilkan status service (`active`/`inactive` dan `enabled`/`disabled`). Jika salah satu endpoint tidak dapat dihubungi, layar itu menampilkan error dan terus mencoba ulang; layar Pengaturan tetap bisa dipakai.
+
+`g` hanya berlaku saat mode token file aktif (`Auth token file` terisi dan `Auth token` kosong). Token yang dihasilkan 64 karakter hex (atau lebih jika `Token min len` lebih besar), ditulis atomik dengan mode `0600`, dan tidak pernah ditampilkan di layar. `c` memakai clipboard terminal via OSC 52; sebagian terminal atau multiplexer perlu mengaktifkan dukungan OSC 52/clipboard.
 
 ## Perilaku yang perlu diketahui
 
@@ -233,7 +246,7 @@ Aturan praktis:
 3. Firewall port USB/IP dan kontrol hanya di interface VPN.
 4. Dashboard web default `127.0.0.1:8080` dan tidak punya autentikasi HTTP; akses lewat SSH tunnel atau lindungi dengan firewall.
 5. Jangan export keyboard/mouse/input device yang sedang dipakai tanpa sadar — device akan lepas dari mesin asal.
-6. Token bukan pengganti enkripsi. Simpan di file mode `0600` (`/etc/usbflow/token`) atau isi `auth.token` lewat TUI; file config ditulis mode `0600`.
+6. Token bukan pengganti enkripsi. Simpan di file mode `0600` (`/etc/usbflow/token`) atau isi `auth.token` lewat TUI; file config ditulis mode `0600`. Tombol `c` di TUI mengirim token ke clipboard terminal lewat OSC 52 — hanya lakukan di sesi terminal yang tepercaya, dan bersihkan clipboard setelah selesai membagikannya.
 7. Satu device hanya untuk satu peer penerima pada satu waktu. Ini batasan USB, bukan bug.
 
 Contoh WireGuard di laptop:
@@ -264,7 +277,8 @@ sudo usbflow ports --config /etc/usbflow/peer.toml
 | `config ... belum ada` | Jalankan `sudo usbflow tui`, isi layar Pengaturan (`3`), tekan `s`, baru jalankan `usbflow`. |
 | `vhci-hcd is not available` | `sudo modprobe vhci-hcd`; install paket usbip. |
 | `usbip-host is not available` | `sudo modprobe usbip-host`; cek `ls /sys/bus/usb/drivers/usbip-host`. |
-| `auth token is too short` / token error | Buat token 32+ byte (`openssl rand -hex 32`), samakan di semua peer, atur di layar Pengaturan. |
+| `auth token is too short` / token error | Di layar Pengaturan pilih `Auth token file` lalu tekan `g` untuk generate token, atau buat manual (`openssl rand -hex 32`); samakan token di semua peer. |
+| `c` tidak menyalin token | Terminal/multiplexer belum mendukung OSC 52. Aktifkan dukungan clipboard terminal, atau salin token file secara lokal (mis. `wl-copy`/`xclip`); jangan tempel token ke chat/log. |
 | `Connection refused` | Daemon belum jalan, bind ke IP VPN yang salah, atau firewall. |
 | Peer tidak muncul di Terima | Peer pengirim harus mendial `control_listen` peer penerima; cek `peers` di layar Pengaturan dan `journalctl -u usbflow-peer -f`. |
 | Device tidak muncul setelah attach | Cek `dmesg`, `usbflow tui` layar Terima, dan `usbip_status`. |

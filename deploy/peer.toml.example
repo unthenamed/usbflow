@@ -2,6 +2,8 @@
 #
 # File ini bisa dibuat dan diubah seluruhnya dari TUI: jalankan `usbflow tui`,
 # buka layar Pengaturan (3), ubah setelan, lalu tekan s untuk menyimpan.
+# Di layar Pengaturan: p start/restart daemon, x stop, g generate token file,
+# dan c salin token ke clipboard terminal (OSC 52).
 #
 # Every peer is symmetric: it can export local USB ports (Kirim) and attach
 # ports advertised by other peers (Terima) at the same time. One config, one
