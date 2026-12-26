@@ -35,13 +35,13 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 | Sisi | Yang dilakukan |
 | :--- | :--- |
 | **Kirim** | Meng-enumerasi port USB fisik lokal, meng-*arm* port terpilih di `usbip-host`, lalu menerbitkannya ke peer tujuan melalui koneksi kontrol keluar yang NAT-friendly. |
-| **Terima** | Membuka listener kontrol untuk peer lain, melakukan approval, lalu meng-attach port remote yang aktif ke `vhci-hcd`. Setiap port remote mendapat vhci port sendiri. |
+| **Terima** | Menerima koneksi kontrol di port bersama, melakukan approval, lalu meng-attach port remote yang aktif ke `vhci-hcd`. Setiap port remote mendapat vhci port sendiri. |
 
 - **Satu `peer.toml` dan satu port untuk kedua arah.** HTTP dashboard, kontrol peer, dan USB/IP berbagi listener TCP yang sama; satu dashboard web, satu TUI, dan satu binary `usbflow`.
 - **Semua pengaturan tersedia di TUI.** Tekan `s` di layar Pengaturan untuk validasi dan menyimpan perubahan secara atomik dengan mode `0600`. Jika config belum ada, `usbflow tui` langsung membuka layar Pengaturan.
 - **Multi-device dan multi-peer.** Satu peer dapat mengirim banyak port fisik sekaligus dan menerima banyak port dari banyak peer. Handshake jaringan berjalan paralel per port; hanya langkah attach lokal yang diserialkan.
 - **Tahan replug dan mode switch.** Port tetap di-*arm* di `usbip-host/match_busid` walaupun sedang kosong. Saat device dicabut, di-replug, atau berganti mode, port tetap milik usbflow dan device baru langsung diekspor ulang.
-- **Simetris tanpa saling kunci.** Peer menolak koneksi kontrol yang membawa `peer_id`-nya sendiri, jadi salah konfigurasi endpoint diri tidak akan membuat device ter-attach balik ke mesin asal. Untuk saling kirim, daftarkan endpoint kontrol satu sama lain di `peers`; peer yang hanya menerima cukup tidak mengisi `peers`, dan peer yang hanya mengirim cukup tidak perlu didaftarkan di peer lain.
+- **Simetris tanpa saling kunci.** Peer menolak koneksi kontrol yang membawa `peer_id`-nya sendiri, jadi salah konfigurasi endpoint diri tidak akan membuat device ter-attach balik ke mesin asal. Untuk saling kirim, daftarkan endpoint port bersama satu sama lain di `peers`; peer yang hanya menerima cukup tidak mengisi `peers`, dan peer yang hanya mengirim cukup tidak perlu didaftarkan di peer lain.
 
 ## Fitur
 
@@ -74,14 +74,14 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 | `git`, `make`, linker C, Rust 1.75+ (`rustc` + `cargo`) | Wajib jika build dari source | Linker C: `build-essential` (Debian/Ubuntu) atau `gcc` (Fedora). |
 | systemd | Disarankan | Untuk service `usbflow-peer`; menjalankan di foreground tetap bisa tanpa systemd. |
 | `usbguard` | Opsional | Hanya untuk mengekspor HP Android dengan ADB/USB debugging di mesin pengirim; lihat [Android ADB](#android-adb-usb-debugging). |
-| WireGuard (`wg`) / Tailscale | Sangat disarankan | Enkripsi transport. USB/IP tidak mengenkripsi data; jangan lewat internet tanpa VPN. |
+| WireGuard (`wg`) / Tailscale | Wajib bila lewat jaringan tidak tepercaya | Enkripsi transport. USB/IP dan kontrol tidak punya autentikasi bawaan serta data USB plaintext; jangan lewat internet tanpa VPN. |
 
 Cek dan muat modul di **kedua mesin**:
 
 ```bash
 modinfo usbip-host vhci-hcd
 sudo modprobe usbip-host vhci-hcd
-ls /sys/bus/usb/drivers/usbip-host /sys/bus/usb/drivers/vhci_hcd >/dev/null && echo "modul USB/IP siap"
+ls /sys/bus/usb/drivers/usbip-host /sys/devices/platform/vhci_hcd.0/status >/dev/null && echo "modul USB/IP siap"
 ```
 
 Jika `modinfo` atau `modprobe` gagal karena modul tidak tersedia, pasang paket
@@ -144,6 +144,9 @@ curl -fsSL https://raw.githubusercontent.com/unthenamed/usbflow/main/install.sh 
 ```
 
 Script akan memeriksa/memasang alat build dan paket modul kernel bila perlu, memuat `usbip-host`/`vhci-hcd`, memasang Rust 1.75+ lewat rustup bila belum ada, clone dan build dari source, menjalankan test, lalu memasang `/usr/local/bin/usbflow` serta unit `usbflow-peer.service`. Jika `/etc/usbflow/peer.toml` sudah ada, script meng-*enable* dan me-restart service agar binary baru langsung dipakai; config yang sudah ada tidak pernah ditimpa. Script memakai `sudo` bila dijalankan sebagai user biasa.
+
+> [!NOTE]
+> Versi ini memakai satu field `listen` tanpa bagian `[auth]`. Config lama yang masih berisi `usbip_listen`, `control_listen`, `web_listen`, atau `[auth]` perlu disesuaikan sebelum service di-restart (lihat [`deploy/peer.toml.example`](deploy/peer.toml.example)).
 
 Untuk melihat script sebelum menjalankan:
 
@@ -239,18 +242,18 @@ sudo systemctl status usbflow-peer
 sudo usbflow --config /etc/usbflow/peer.toml
 ```
 
-Buka dashboard melalui SSH tunnel:
+Buka dashboard:
 
-Dashboard berbagi port yang sama dengan USB/IP dan kontrol, mis. `http://10.8.0.1:3240/` lewat VPN. Bila perlu lewat SSH tunnel ke port bersama tersebut:
+Dashboard berbagi port yang sama dengan USB/IP dan kontrol, mis. `http://10.8.0.1:3240/` lewat VPN. Bila perlu lewat SSH tunnel ke alamat port bersama di VPS:
 
 ```bash
-ssh -L 8080:127.0.0.1:3240 10.8.0.1
+ssh -L 8080:10.8.0.1:3240 10.8.0.1
 # lalu buka http://127.0.0.1:8080
 ```
 
 Di dashboard atau TUI:
 
-- **Kirim** — aktifkan port fisik lokal yang ingin diekspor dan tambahkan endpoint kontrol peer tujuan.
+- **Kirim** — aktifkan port fisik lokal yang ingin diekspor dan tambahkan endpoint port bersama peer tujuan.
 - **Terima** — peer yang mendial masuk akan muncul; setujui (atau biarkan `auto_approve = true`), lalu aktifkan port yang ingin di-attach. Port aktif di peer pengirim langsung muncul otomatis.
 
 ---
@@ -265,7 +268,7 @@ usbflow ports              # tampilkan port USB lokal dan status kirim
 usbflow ports --json
 ```
 
-Semua perintah menerima `--config <path>` (default `/etc/usbflow/peer.toml`, env `USBFLOW_CONFIG`).
+Semua perintah menerima `--config <path>` (default `/etc/usbflow/peer.toml`, env `USBFLOW_CONFIG`). Daemon, `check`, dan pengelolaan service lewat TUI memerlukan root (`sudo`); `ports` dapat dijalankan sebagai user biasa.
 
 ## TUI
 
@@ -274,7 +277,8 @@ Semua perintah menerima `--config <path>` (default `/etc/usbflow/peer.toml`, env
 ```bash
 sudo usbflow tui                         # config default /etc/usbflow/peer.toml
 sudo usbflow tui --config /path/peer.toml
-usbflow tui --url http://127.0.0.1:3240  # dashboard lewat SSH tunnel/VPN
+usbflow tui --url http://10.8.0.1:3240   # dashboard lewat VPN
+usbflow tui --url http://127.0.0.1:8080  # dashboard lewat SSH tunnel (lihat langkah 5)
 usbflow tui --refresh-ms 300
 ```
 
@@ -356,7 +360,7 @@ sudo usbflow ports --config /etc/usbflow/peer.toml
 
 | Gejala | Penyebab / solusi |
 | :--- | :--- |
-| `config ... belum ada` | Jalankan `sudo usbflow tui`, isi layar Pengaturan (`3`), tekan `s`, baru jalankan `usbflow`. |
+| `config ... belum ada` | Jalankan `sudo usbflow tui`, isi layar Pengaturan (`3`), tekan `s`. Untuk config default, TUI otomatis enable dan start service `usbflow-peer`; untuk foreground/custom jalankan `sudo usbflow --config <path>`. |
 | `vhci-hcd is not available` | `sudo modprobe vhci-hcd`; jika modul tidak ada pasang paket modul kernel (`linux-modules-extra-$(uname -r)` di Debian/Ubuntu, `kernel-modules-extra` di Fedora). Paket CLI `usbip` tidak diperlukan. |
 | `usbip-host is not available` | `sudo modprobe usbip-host`; cek `ls /sys/bus/usb/drivers/usbip-host`. Jika modul tidak ada, pasang paket modul kernel seperti di atas. |
 | Peer di dashboard/TUI `offline` atau log `connection timed out` | Cek VPN dulu: `sudo wg show` (harus ada handshake baru) atau status Tailscale. Pastikan firewall mengizinkan TCP `3240` (port bersama) dari subnet VPN, lalu cek `systemctl status usbflow-peer` dan `sudo usbflow check` di peer tujuan. |
