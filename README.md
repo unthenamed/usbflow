@@ -138,6 +138,40 @@ sudo apt install usbguard   # Fedora: sudo dnf install usbguard
 
 ### 2. Build & install
 
+#### Instalasi satu perintah
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/unthenamed/usbflow/main/install.sh | bash
+```
+
+Script akan memeriksa/memasang alat build dan paket modul kernel bila perlu, memuat `usbip-host`/`vhci-hcd`, memasang Rust 1.75+ lewat rustup bila belum ada, clone dan build dari source, menjalankan test, lalu memasang `/usr/local/bin/usbflow` serta unit `usbflow-peer.service`. Jika `/etc/usbflow/peer.toml` sudah ada, script meng-*enable* dan me-restart service agar binary baru langsung dipakai; config dan token yang sudah ada tidak pernah ditimpa. Script memakai `sudo` bila dijalankan sebagai user biasa.
+
+Untuk melihat script sebelum menjalankan:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/unthenamed/usbflow/main/install.sh -o install.sh
+less install.sh
+bash install.sh
+```
+
+Opsi tambahan (lewat `bash -s --`):
+
+```bash
+# Pasang USBGuard + aturan ADB bila rules.conf belum ada
+curl -fsSL https://raw.githubusercontent.com/unthenamed/usbflow/main/install.sh | bash -s -- --with-usbguard
+
+# Lebih cepat / tanpa start service
+curl -fsSL https://raw.githubusercontent.com/unthenamed/usbflow/main/install.sh | bash -s -- --skip-tests --no-start
+
+# Build dari checkout lokal / ref tertentu
+bash install.sh --src /path/ke/usbflow --skip-tests
+bash install.sh --ref v0.1.0
+```
+
+Dukungan package manager untuk instalasi dependensi otomatis: `apt` (Debian/Ubuntu), `dnf` (Fedora), dan `pacman` (Arch). Di distro lain, pasang kebutuhan pada bagian prasyarat di atas terlebih dahulu; script tetap bisa build bila alat dan modul kernel sudah tersedia.
+
+#### Build manual
+
 Build dan uji sebagai user biasa:
 
 ```bash
