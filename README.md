@@ -62,50 +62,100 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 
 ## Mulai cepat
 
-### 1. Prasyarat
+### 1. Yang harus di-install
 
-Kedua mesin:
+`usbflow` membutuhkan **Linux dan modul kernel USB/IP**. Paket/CLI `usbip`
+**tidak diperlukan** karena `usbflow` bekerja langsung lewat sysfs.
 
-- Linux dengan `CONFIG_USBIP_CORE`, `CONFIG_USBIP_HOST`, dan `CONFIG_USBIP_VHCI_HCD`.
-- Root untuk menulis sysfs, bind `usbip-host`, dan attach `vhci-hcd`.
-- Rust 1.75+ untuk build.
+| Kebutuhan | Wajib? | Keterangan |
+| :--- | :--- | :--- |
+| Modul kernel `usbip-core`, `usbip-host`, `vhci-hcd` | Wajib di **kedua mesin** | Untuk mengekspor port (Kirim) dan meng-attach device virtual (Terima). Cek dengan `modinfo usbip-host vhci-hcd`. |
+| Root (`sudo`) | Wajib | Menulis sysfs, bind `usbip-host`, attach `vhci-hcd`, dan mengelola service. |
+| `git`, `make`, linker C, Rust 1.75+ (`rustc` + `cargo`) | Wajib jika build dari source | Linker C: `build-essential` (Debian/Ubuntu) atau `gcc` (Fedora). |
+| systemd | Disarankan | Untuk service `usbflow-peer`; menjalankan di foreground tetap bisa tanpa systemd. |
+| `usbguard` | Opsional | Hanya untuk mengekspor HP Android dengan ADB/USB debugging di mesin pengirim; lihat [Android ADB](#android-adb-usb-debugging). |
+| `openssl` | Opsional | Hanya untuk membuat token manual di luar TUI (`openssl rand -hex 32`). TUI bisa membuat token sendiri. |
+| WireGuard (`wg`) / Tailscale | Sangat disarankan | Enkripsi transport. USB/IP tidak mengenkripsi data; jangan lewat internet tanpa VPN. |
 
-`usbflow` **tidak memerlukan paket/CLI `usbip`**; ia bekerja langsung lewat
-sysfs dan modul kernel. Cukup pastikan modulnya tersedia dan bisa dimuat:
+Cek dan muat modul di **kedua mesin**:
 
 ```bash
+modinfo usbip-host vhci-hcd
 sudo modprobe usbip-host vhci-hcd
+ls /sys/bus/usb/drivers/usbip-host /sys/bus/usb/drivers/vhci_hcd >/dev/null && echo "modul USB/IP siap"
 ```
 
-Jika `modprobe` gagal karena modul tidak ada, pasang paket modul kernel yang
-sesuai dengan kernel Anda. Nama paketnya tergantung distro/kernel; di
-Debian/Ubuntu sering `linux-modules-extra-$(uname -r)`, di Fedora
-`kernel-modules-extra`:
+Jika `modinfo` atau `modprobe` gagal karena modul tidak tersedia, pasang paket
+modul kernel yang sesuai dengan kernel yang sedang berjalan. Nama paketnya
+tergantung distro/kernel; contoh di bawah hanya perlu dijalankan bila modul
+memang belum ada:
 
 ```bash
-# Debian / Ubuntu (opsional, hanya jika modul belum tersedia)
+# Debian / Ubuntu
 sudo apt update
 sudo apt install "linux-modules-extra-$(uname -r)"
 
-# Fedora (opsional)
+# Fedora
 sudo dnf install kernel-modules-extra
 ```
 
-Paket `usbip`/`linux-tools-generic` hanya berisi utilitas CLI `usbip` dan tidak
-dipakai oleh `usbflow` (dan di sebagian distro tidak tersedia atau sudah
-direname).
+Jika paket untuk kernel tersebut tidak ditemukan, cek paket kernel yang
+tersedia di repo distro Anda (misalnya `apt-cache search linux-modules-extra`
+atau `dnf search kernel-modules-extra`), lalu pasang yang cocok dengan
+`uname -r`.
+
+Paket `usbip`/`linux-tools-generic` (bila tersedia di repo Anda) hanya berisi
+utilitas CLI `usbip` dan **tidak dipakai** oleh `usbflow`. Jika modul kernel
+sudah tersedia (built-in atau terpasang lewat paket kernel), tidak perlu
+install paket apa pun untuk USB/IP.
+
+Pasang Rust 1.75+ (pilih salah satu):
+
+```bash
+# Cara yang disarankan: rustup
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+. "$HOME/.cargo/env"
+
+# Alternatif: paket distro, pastikan `rustc --version` >= 1.75
+# sudo apt install cargo rustc
+```
+
+Pasang alat build dasar:
+
+```bash
+# Debian / Ubuntu
+sudo apt install -y git make build-essential curl
+
+# Fedora
+sudo dnf install -y git make gcc curl
+```
+
+Untuk Android ADB (opsional, hanya di mesin yang mengekspor HP):
+
+```bash
+sudo apt install usbguard   # Fedora: sudo dnf install usbguard
+```
 
 ### 2. Build & install
+
+Build dan uji sebagai user biasa:
 
 ```bash
 git clone https://github.com/unthenamed/usbflow.git
 cd usbflow
 cargo build --release
 cargo test --workspace
-sudo make install
 ```
 
-`make install` memasang binary `/usr/local/bin/usbflow` dan unit `usbflow-peer.service`. File config tidak dibuat otomatis — buat melalui `sudo usbflow tui` lalu simpan dari layar Pengaturan.
+Lalu pasang binary dan unit service:
+
+```bash
+sudo install -m 0755 target/release/usbflow /usr/local/bin/usbflow
+sudo install -m 0644 deploy/usbflow-peer.service /etc/systemd/system/usbflow-peer.service
+sudo systemctl daemon-reload
+```
+
+Perintah di atas sama dengan isi `make install` (`sudo make install` juga bisa dipakai jika `cargo` tersedia di `PATH` root). `daemon-reload` diperlukan agar systemd membaca unit yang baru dipasang. File config tidak dibuat otomatis — buat melalui `sudo usbflow tui` lalu simpan dari layar Pengaturan.
 
 ### 3. Siapkan token
 
@@ -124,7 +174,7 @@ Jika memilih `Auth token` inline (tanpa file), isi token panjang yang sama di se
 
 ### 4. Konfigurasi lewat TUI
 
-Misalkan laptop berada di `10.8.0.1` dan VPS di `10.8.0.2` (di atas WireGuard):
+Misalkan VPS berada di `10.8.0.1` dan laptop di `10.8.0.3` (contoh alamat WireGuard; sesuaikan dengan jaringan Anda):
 
 ```bash
 sudo usbflow tui
@@ -139,14 +189,14 @@ sudo usbflow tui
 4. Di layar Pengaturan, `p` menjalankan ulang/start service, `x` menghentikan service, `g` membuat token file acak, dan `c` menyalin token ke clipboard terminal. `p`/`x` hanya mengelola config default `/etc/usbflow/peer.toml`; simpan perubahan dengan `s` sebelum menekan `p`.
 5. Keluar dengan `q`.
 
-Contoh config untuk laptop yang bertukar port dua arah dengan VPS:
+Contoh config untuk laptop (`10.8.0.3`) yang bertukar port dua arah dengan VPS (`10.8.0.1`):
 
 ```toml
 peer_id = "laptop-rumah"
 name = "Laptop Rumah"
-usbip_listen = "10.8.0.1:3240"
-control_listen = "10.8.0.1:3241"
-peers = ["10.8.0.2:3241"]
+usbip_listen = "10.8.0.3:3240"
+control_listen = "10.8.0.3:3241"
+peers = ["10.8.0.1:3241"]
 web_listen = "127.0.0.1:8080"
 state_dir = "/var/lib/usbflow"
 auto_approve = true
@@ -157,7 +207,7 @@ required = true
 token_file = "/etc/usbflow/token"
 ```
 
-Di VPS, tukar alamatnya (`10.8.0.2` sebagai listen dan `10.8.0.1:3241` di `peers`) dengan token yang sama. Referensi lengkap tersedia di [`deploy/peer.toml.example`](deploy/peer.toml.example).
+Di VPS, tukar alamatnya (`10.8.0.1` sebagai listen dan `10.8.0.3:3241` di `peers`) dengan token yang sama. Referensi lengkap tersedia di [`deploy/peer.toml.example`](deploy/peer.toml.example).
 
 ### 5. Jalankan daemon
 
@@ -256,27 +306,30 @@ Header menampilkan status `online`/`offline` kedua sisi; `[3] Atur*` berarti ada
 Aturan praktis:
 
 1. **Wajib** jalankan di atas WireGuard/Tailscale/SSH tunnel bila melewati jaringan publik.
-2. Bind listener ke IP privat WireGuard, mis. `usbip_listen = "10.8.0.1:3240"` dan `control_listen = "10.8.0.1:3241"`.
+2. Bind listener ke IP privat WireGuard, mis. `usbip_listen = "10.8.0.3:3240"` di laptop dan `usbip_listen = "10.8.0.1:3240"` di VPS, serta `control_listen` ke IP WireGuard masing-masing.
 3. Firewall port USB/IP dan kontrol hanya di interface VPN.
 4. Dashboard web default `127.0.0.1:8080` dan tidak punya autentikasi HTTP; akses lewat SSH tunnel atau lindungi dengan firewall.
 5. Jangan export keyboard/mouse/input device yang sedang dipakai tanpa sadar — device akan lepas dari mesin asal.
 6. Token bukan pengganti enkripsi. Simpan di file mode `0600` (`/etc/usbflow/token`) atau isi `auth.token` lewat TUI; file config ditulis mode `0600`. Tombol `c` di TUI mengirim token ke clipboard terminal lewat OSC 52 — hanya lakukan di sesi terminal yang tepercaya, dan bersihkan clipboard setelah selesai membagikannya.
 7. Satu device hanya untuk satu peer penerima pada satu waktu. Ini batasan USB, bukan bug.
 
-Contoh WireGuard di laptop:
+Contoh WireGuard di laptop (`10.8.0.3`):
 
 ```ini
 [Interface]
-Address = 10.8.0.1/24
+Address = 10.8.0.3/24
 ListenPort = 51820
 PrivateKey = ...
 
 [Peer]
+# VPS 10.8.0.1
 PublicKey = ...
-AllowedIPs = 10.8.0.2/32
+AllowedIPs = 10.8.0.1/32
+Endpoint = <IP-publik-VPS>:51820
+PersistentKeepalive = 25
 ```
 
-Di VPS, sesuaikan `Address`/`AllowedIPs`, dan tambahkan `PersistentKeepalive = 25` di sisi yang berada di belakang NAT.
+Di VPS (`10.8.0.1`), `Address = 10.8.0.1/24` dan `AllowedIPs = 10.8.0.3/32` untuk peer laptop. Tambahkan `Endpoint`/`PersistentKeepalive` di sisi yang berada di belakang NAT.
 
 ## Troubleshooting
 
@@ -289,8 +342,10 @@ sudo usbflow ports --config /etc/usbflow/peer.toml
 | Gejala | Penyebab / solusi |
 | :--- | :--- |
 | `config ... belum ada` | Jalankan `sudo usbflow tui`, isi layar Pengaturan (`3`), tekan `s`, baru jalankan `usbflow`. |
-| `vhci-hcd is not available` | `sudo modprobe vhci-hcd`; install paket usbip. |
-| `usbip-host is not available` | `sudo modprobe usbip-host`; cek `ls /sys/bus/usb/drivers/usbip-host`. |
+| `vhci-hcd is not available` | `sudo modprobe vhci-hcd`; jika modul tidak ada pasang paket modul kernel (`linux-modules-extra-$(uname -r)` di Debian/Ubuntu, `kernel-modules-extra` di Fedora). Paket CLI `usbip` tidak diperlukan. |
+| `usbip-host is not available` | `sudo modprobe usbip-host`; cek `ls /sys/bus/usb/drivers/usbip-host`. Jika modul tidak ada, pasang paket modul kernel seperti di atas. |
+| Peer di dashboard/TUI `offline` atau log `connection timed out` | Cek VPN dulu: `sudo wg show` (harus ada handshake baru) atau status Tailscale. Pastikan firewall mengizinkan TCP `3240` dan `3241` dari subnet VPN, lalu cek `systemctl status usbflow-peer` dan `sudo usbflow check` di peer tujuan. |
+| Android ADB tetap `present`/`exported` lalu hilang | Pastikan `usbguard` terpasang/aktif dan aturan `block with-interface one-of { ff:42:01 }` berada sebelum `allow`; `auto_authorize` di config harus `true`. Lihat [Android ADB](#android-adb-usb-debugging). |
 | `auth token is too short` / token error | Di layar Pengaturan pilih `Auth token file` lalu tekan `g` untuk generate token, atau buat manual (`openssl rand -hex 32`); samakan token di semua peer. |
 | `c` tidak menyalin token | Terminal/multiplexer belum mendukung OSC 52. Aktifkan dukungan clipboard terminal, atau salin token file secara lokal (mis. `wl-copy`/`xclip`); jangan tempel token ke chat/log. |
 | `Connection refused` | Daemon belum jalan, bind ke IP VPN yang salah, atau firewall. |
