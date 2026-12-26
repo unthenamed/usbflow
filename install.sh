@@ -382,7 +382,7 @@ if [[ ! -f /etc/usbflow/peer.toml ]]; then
     printf '%s\n' "  Config : belum ada"
     printf '%s\n' ""
     printf '%s\n' "Langkah berikutnya:"
-    printf '%s\n' "  sudo usbflow tui   # isi layar Pengaturan (3), lalu tekan s untuk menyimpan"
+    printf '%s\n' "  sudo usbflow tui   # isi layar Atur (4), lalu tekan s untuk menyimpan"
 else
     printf '%s\n' "  Config : /etc/usbflow/peer.toml (tidak diubah)"
 fi

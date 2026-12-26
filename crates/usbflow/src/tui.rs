@@ -29,7 +29,9 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState, Wrap,
+};
 use ratatui::{Frame, Terminal};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -43,6 +45,17 @@ const POLL_TIMEOUT: Duration = Duration::from_millis(1500);
 const POST_TIMEOUT: Duration = Duration::from_secs(5);
 const FLASH_SECS: u64 = 8;
 const SERVICE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+const BG: Color = Color::Rgb(12, 16, 23);
+const BORDER: Color = Color::Rgb(45, 58, 78);
+const TEXT: Color = Color::Rgb(226, 232, 240);
+const MUTED: Color = Color::Rgb(100, 116, 139);
+const DIM: Color = Color::Rgb(64, 78, 99);
+const ACCENT: Color = Color::Rgb(56, 189, 248);
+const GREEN: Color = Color::Rgb(52, 211, 153);
+const YELLOW: Color = Color::Rgb(250, 204, 21);
+const RED: Color = Color::Rgb(248, 113, 113);
+const SELECTED_BG: Color = Color::Rgb(30, 41, 59);
 
 pub struct TuiOptions {
     pub node_url: String,
@@ -365,7 +378,7 @@ enum Event {
     Node(Result<NodeSnapshot, String>),
     Client(Result<ClientSnapshot, String>),
     Action(Result<String, String>),
-    Service(Result<String, String>),
+    Service(Result<SystemStatus, String>),
 }
 
 struct ActionRequest {
@@ -376,22 +389,97 @@ struct ActionRequest {
     success: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnitKind {
+    Daemon,
+    Usbguard,
+}
+
+impl UnitKind {
+    fn unit(self) -> &'static str {
+        match self {
+            Self::Daemon => DAEMON_SERVICE,
+            Self::Usbguard => USBGUARD_SERVICE,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Daemon => "usbflow-peer",
+            Self::Usbguard => "usbguard",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnitOp {
+    ToggleActive,
+    ToggleEnabled,
+    Restart,
+}
+
 enum ActionJob {
     Http(ActionRequest),
-    ApplyConfig { path: PathBuf },
-    StartDaemon { path: PathBuf },
-    StopDaemon { path: PathBuf },
+    ApplyConfig {
+        path: PathBuf,
+    },
+    Unit {
+        path: PathBuf,
+        kind: UnitKind,
+        op: UnitOp,
+    },
     ServiceStatus,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct UnitStatus {
+    active: String,
+    enabled: String,
+}
+
+impl UnitStatus {
+    fn unknown() -> Self {
+        Self {
+            active: "unknown".into(),
+            enabled: "unknown".into(),
+        }
+    }
+
+    fn installed(&self) -> bool {
+        self.active != "unknown" && self.enabled != "not-found"
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self.active.as_str(), "active" | "reloading")
+    }
+
+    fn is_enabled(&self) -> bool {
+        matches!(self.enabled.as_str(), "enabled" | "enabled-runtime")
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SystemStatus {
+    service: UnitStatus,
+    usbguard: UnitStatus,
+}
+
 const DAEMON_SERVICE: &str = "usbflow-peer.service";
+const USBGUARD_SERVICE: &str = "usbguard.service";
 const SERVICE_CONFIG_PATH: &str = "/etc/usbflow/peer.toml";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Node,
     Client,
+    System,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SystemFocus {
+    Service,
+    Usbguard,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -813,6 +901,7 @@ struct App {
     screen: Screen,
     node_panel: NodePanel,
     client_panel: ClientPanel,
+    system_focus: SystemFocus,
     node_port_sel: usize,
     node_client_sel: usize,
     client_node_sel: usize,
@@ -820,7 +909,7 @@ struct App {
     input: Option<InputState>,
     help: bool,
     flash: Option<Flash>,
-    service_status: Option<String>,
+    system_status: Option<SystemStatus>,
 }
 
 impl App {
@@ -843,6 +932,7 @@ impl App {
             screen: initial_screen,
             node_panel: NodePanel::Ports,
             client_panel: ClientPanel::Nodes,
+            system_focus: SystemFocus::Service,
             node_port_sel: 0,
             node_client_sel: 0,
             client_node_sel: 0,
@@ -850,7 +940,7 @@ impl App {
             input: None,
             help: false,
             flash: None,
-            service_status: None,
+            system_status: None,
         }
     }
 
@@ -870,9 +960,12 @@ impl App {
             Event::Client(Err(err)) => self.client.error = Some(err),
             Event::Action(Ok(message)) => self.set_flash(message, false),
             Event::Action(Err(message)) => self.set_flash(message, true),
-            Event::Service(Ok(status)) => self.service_status = Some(status),
+            Event::Service(Ok(status)) => self.system_status = Some(status),
             Event::Service(Err(_)) => {
-                self.service_status = Some("daemon: tidak diketahui".into());
+                self.system_status = Some(SystemStatus {
+                    service: UnitStatus::unknown(),
+                    usbguard: UnitStatus::unknown(),
+                });
             }
         }
     }
@@ -974,6 +1067,10 @@ impl App {
                 return false;
             }
             KeyCode::Char('3') => {
+                self.screen = Screen::System;
+                return false;
+            }
+            KeyCode::Char('4') => {
                 self.screen = Screen::Settings;
                 return false;
             }
@@ -1000,6 +1097,12 @@ impl App {
                             ClientPanel::Ports => ClientPanel::Nodes,
                         };
                     }
+                    Screen::System => {
+                        self.system_focus = match self.system_focus {
+                            SystemFocus::Service => SystemFocus::Usbguard,
+                            SystemFocus::Usbguard => SystemFocus::Service,
+                        };
+                    }
                     Screen::Settings => {}
                 }
                 return false;
@@ -1010,7 +1113,8 @@ impl App {
         match self.screen {
             Screen::Node => self.handle_node_key(code, action_tx),
             Screen::Client => self.handle_client_key(code, action_tx),
-            Screen::Settings => self.handle_settings_key(code, action_tx),
+            Screen::System => self.handle_system_key(code, action_tx),
+            Screen::Settings => self.handle_settings_key(code),
         }
         false
     }
@@ -1080,46 +1184,41 @@ impl App {
         }
     }
 
-    fn start_daemon(&mut self, action_tx: &Sender<ActionJob>) {
+    fn dispatch_unit(&mut self, action_tx: &Sender<ActionJob>, kind: UnitKind, op: UnitOp) {
         let path = self.editor.path.clone();
-        if self.editor.dirty || self.editor.load_failed {
-            self.set_flash(
-                "ada perubahan config yang belum disimpan; tekan s untuk simpan & jalankan dulu",
-                true,
-            );
-            return;
-        }
-        if !is_service_config(&path) {
-            self.set_flash(
-                "start/stop hanya untuk config default /etc/usbflow/peer.toml (service usbflow-peer)",
-                true,
-            );
-            return;
-        }
-        if action_tx.send(ActionJob::StartDaemon { path }).is_err() {
-            self.set_flash("worker aksi berhenti; daemon tidak dijalankan", true);
+        if action_tx.send(ActionJob::Unit { path, kind, op }).is_err() {
+            self.set_flash("worker aksi berhenti", true);
         }
     }
 
-    fn stop_daemon(&mut self, action_tx: &Sender<ActionJob>) {
-        let path = self.editor.path.clone();
-        if !is_service_config(&path) {
-            self.set_flash(
-                "start/stop hanya untuk config default /etc/usbflow/peer.toml (service usbflow-peer)",
-                true,
-            );
-            return;
-        }
-        if action_tx.send(ActionJob::StopDaemon { path }).is_err() {
-            self.set_flash("worker aksi berhenti; daemon tidak dihentikan", true);
+    fn handle_system_key(&mut self, code: KeyCode, action_tx: &Sender<ActionJob>) {
+        let kind = match self.system_focus {
+            SystemFocus::Service => UnitKind::Daemon,
+            SystemFocus::Usbguard => UnitKind::Usbguard,
+        };
+        match code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                self.system_focus = SystemFocus::Service;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.system_focus = SystemFocus::Usbguard;
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                self.dispatch_unit(action_tx, kind, UnitOp::ToggleActive);
+            }
+            KeyCode::Char('e') => {
+                self.dispatch_unit(action_tx, kind, UnitOp::ToggleEnabled);
+            }
+            KeyCode::Char('p') => {
+                self.dispatch_unit(action_tx, kind, UnitOp::Restart);
+            }
+            _ => {}
         }
     }
 
-    fn handle_settings_key(&mut self, code: KeyCode, action_tx: &Sender<ActionJob>) {
+    fn handle_settings_key(&mut self, code: KeyCode) {
         let len = CONFIG_FIELDS.len();
         match code {
-            KeyCode::Char('p') => self.start_daemon(action_tx),
-            KeyCode::Char('x') => self.stop_daemon(action_tx),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.editor.selection = move_selection(self.editor.selection, len, -1);
             }
@@ -1437,9 +1536,10 @@ fn spawn_action_worker(rx: Receiver<ActionJob>, tx: Sender<Event>) -> Result<()>
                             .map_err(|err| format!("{}: {err:#}", request.error_label)),
                     ),
                     ActionJob::ApplyConfig { path } => Event::Action(apply_saved_config(&path)),
-                    ActionJob::StartDaemon { path } => Event::Action(start_service_daemon(&path)),
-                    ActionJob::StopDaemon { path } => Event::Action(stop_service_daemon(&path)),
-                    ActionJob::ServiceStatus => Event::Service(service_status()),
+                    ActionJob::Unit { path, kind, op } => {
+                        Event::Action(run_unit_action(&path, kind, op))
+                    }
+                    ActionJob::ServiceStatus => Event::Service(system_status()),
                 };
                 if tx.send(event).is_err() {
                     break;
@@ -1574,18 +1674,77 @@ fn stop_service_daemon(path: &Path) -> Result<String, String> {
             command_failure(&stop)
         ));
     }
-    Ok(format!(
-        "daemon {DAEMON_SERVICE} dihentikan (service tetap enabled; tekan p untuk start)"
-    ))
+    Ok(format!("daemon {DAEMON_SERVICE} dihentikan"))
 }
 
-fn service_status() -> Result<String, String> {
-    let active = systemctl_word(&["is-active", DAEMON_SERVICE])?;
-    let enabled = systemctl_word(&["is-enabled", DAEMON_SERVICE])?;
-    if enabled == "not-found" {
-        return Ok("daemon: belum terpasang".into());
+fn unit_status(unit: &str) -> Result<UnitStatus, String> {
+    Ok(UnitStatus {
+        active: systemctl_word(&["is-active", unit])?,
+        enabled: systemctl_word(&["is-enabled", unit])?,
+    })
+}
+
+fn system_status() -> Result<SystemStatus, String> {
+    let service = unit_status(DAEMON_SERVICE).unwrap_or_else(|_| UnitStatus::unknown());
+    let usbguard = unit_status(USBGUARD_SERVICE).unwrap_or_else(|_| UnitStatus::unknown());
+    Ok(SystemStatus { service, usbguard })
+}
+
+fn systemctl_checked(args: &[&str], label: &str) -> Result<(), String> {
+    let output = systemctl_output(args)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!("{label}: {}", command_failure(&output)))
     }
-    Ok(format!("daemon: {active} ({enabled})"))
+}
+
+fn toggle_unit_enabled(unit: &str, status: &UnitStatus, label: &str) -> Result<String, String> {
+    let enable = !status.is_enabled();
+    let action = if enable { "enable" } else { "disable" };
+    systemctl_checked(&[action, unit], &format!("gagal {action} {label}"))?;
+    Ok(format!("{label} {action}"))
+}
+
+fn run_unit_action(path: &Path, kind: UnitKind, op: UnitOp) -> Result<String, String> {
+    if kind == UnitKind::Daemon && !is_service_config(path) {
+        return Err(
+            "kontrol usbflow-peer hanya untuk config default /etc/usbflow/peer.toml".into(),
+        );
+    }
+    let status = unit_status(kind.unit())?;
+    if status.active == "unknown" || !status.installed() {
+        return Err(format!("{} belum terpasang", kind.unit()));
+    }
+    match (kind, op) {
+        (UnitKind::Daemon, UnitOp::ToggleActive) => {
+            if status.is_active() {
+                stop_service_daemon(path)
+            } else {
+                start_service_daemon(path)
+            }
+        }
+        (UnitKind::Daemon, UnitOp::ToggleEnabled) => {
+            toggle_unit_enabled(kind.unit(), &status, kind.label())
+        }
+        (UnitKind::Daemon, UnitOp::Restart) => start_service_daemon(path),
+        (UnitKind::Usbguard, UnitOp::ToggleActive) => {
+            if status.is_active() {
+                systemctl_checked(&["stop", USBGUARD_SERVICE], "gagal menghentikan usbguard")?;
+                Ok("usbguard dihentikan".into())
+            } else {
+                systemctl_checked(&["start", USBGUARD_SERVICE], "gagal menjalankan usbguard")?;
+                Ok("usbguard dijalankan".into())
+            }
+        }
+        (UnitKind::Usbguard, UnitOp::ToggleEnabled) => {
+            toggle_unit_enabled(kind.unit(), &status, kind.label())
+        }
+        (UnitKind::Usbguard, UnitOp::Restart) => {
+            systemctl_checked(&["restart", USBGUARD_SERVICE], "gagal restart usbguard")?;
+            Ok("usbguard dijalankan ulang".into())
+        }
+    }
 }
 
 struct TerminalGuard;
@@ -1616,7 +1775,6 @@ pub fn run(options: TuiOptions) -> Result<()> {
     let (action_tx, action_rx) = mpsc::channel();
     let force_node = Arc::new(AtomicBool::new(false));
     let force_client = Arc::new(AtomicBool::new(false));
-    let service_config = is_service_config(&options.config_path);
 
     spawn_poller(
         node_endpoint.clone(),
@@ -1639,9 +1797,7 @@ pub fn run(options: TuiOptions) -> Result<()> {
     if let Some(warning) = app.editor.warning.clone() {
         app.set_flash(warning, true);
     }
-    if service_config {
-        let _ = action_tx.send(ActionJob::ServiceStatus);
-    }
+    let _ = action_tx.send(ActionJob::ServiceStatus);
     let mut last_service_poll = Instant::now();
     loop {
         while let Ok(event) = event_rx.try_recv() {
@@ -1650,12 +1806,10 @@ pub fn run(options: TuiOptions) -> Result<()> {
             if was_action {
                 force_node.store(true, Ordering::Relaxed);
                 force_client.store(true, Ordering::Relaxed);
-                if service_config {
-                    let _ = action_tx.send(ActionJob::ServiceStatus);
-                }
+                let _ = action_tx.send(ActionJob::ServiceStatus);
             }
         }
-        if service_config && last_service_poll.elapsed() >= SERVICE_POLL_INTERVAL {
+        if last_service_poll.elapsed() >= SERVICE_POLL_INTERVAL {
             let _ = action_tx.send(ActionJob::ServiceStatus);
             last_service_poll = Instant::now();
         }
@@ -1675,32 +1829,51 @@ pub fn run(options: TuiOptions) -> Result<()> {
     Ok(())
 }
 
-fn muted() -> Style {
-    Style::default().fg(Color::DarkGray)
+fn base() -> Style {
+    Style::default().fg(TEXT).bg(BG)
 }
 
-fn highlight_style(focused: bool) -> Style {
-    let style = Style::default()
-        .fg(Color::White)
-        .add_modifier(Modifier::BOLD);
-    if focused {
-        style.bg(Color::Blue)
-    } else {
-        style.bg(Color::DarkGray)
-    }
+fn muted() -> Style {
+    Style::default().fg(MUTED)
+}
+
+fn key_style() -> Style {
+    Style::default()
+        .fg(BG)
+        .bg(ACCENT)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn red() -> Style {
+    Style::default().fg(RED)
+}
+
+fn yellow() -> Style {
+    Style::default().fg(YELLOW)
+}
+
+fn green() -> Style {
+    Style::default().fg(GREEN)
 }
 
 fn border_style(focused: bool) -> Style {
+    Style::default().fg(if focused { ACCENT } else { BORDER })
+}
+
+fn row_highlight(focused: bool) -> Style {
     if focused {
-        Style::default().fg(Color::Cyan)
+        Style::default()
+            .fg(TEXT)
+            .bg(SELECTED_BG)
+            .add_modifier(Modifier::BOLD)
     } else {
-        muted()
+        Style::default().fg(TEXT).bg(Color::Rgb(20, 27, 39))
     }
 }
 
 fn yes_style(value: bool) -> Style {
     if value {
-        Style::default().fg(Color::Green)
+        Style::default().fg(GREEN)
     } else {
         muted()
     }
@@ -1708,23 +1881,29 @@ fn yes_style(value: bool) -> Style {
 
 fn status_style(status: &str) -> Style {
     match status {
-        "approved" | "attached" | "connected" => Style::default().fg(Color::Green),
-        "pending" | "connecting" | "busy" => Style::default().fg(Color::Yellow),
-        "rejected" | "error" => Style::default().fg(Color::Red),
+        "approved" | "attached" | "connected" => Style::default().fg(GREEN),
+        "pending" | "connecting" | "busy" | "attaching" | "detaching" => {
+            Style::default().fg(YELLOW)
+        }
+        "rejected" | "error" => Style::default().fg(RED),
         _ => muted(),
     }
 }
 
-fn red() -> Style {
-    Style::default().fg(Color::Red)
-}
-
-fn yellow() -> Style {
-    Style::default().fg(Color::Yellow)
-}
-
-fn green() -> Style {
-    Style::default().fg(Color::Green)
+fn panel_block(title: impl Into<String>, focused: bool) -> Block<'static> {
+    let title = title.into();
+    let title_style = if focused {
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(MUTED).add_modifier(Modifier::BOLD)
+    };
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style(focused))
+        .style(base())
+        .padding(Padding::horizontal(1))
+        .title(Line::from(Span::styled(format!(" {title} "), title_style)))
 }
 
 fn local_port_status(port: &PortState) -> (String, Style) {
@@ -1783,55 +1962,89 @@ fn device_label(port: &PortState) -> String {
     }
 }
 
-fn connection_badge<T>(remote: &Remote<T>) -> (&'static str, Style) {
-    if remote.error.is_some() {
-        (
-            "offline",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )
-    } else if remote.data.is_some() {
-        (
-            "online",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        )
+fn on_off_marker(value: bool) -> &'static str {
+    if value {
+        "● on"
     } else {
-        ("connecting", Style::default().fg(Color::Yellow))
+        "○ off"
     }
+}
+
+fn link_spans<T>(label: &str, remote: &Remote<T>) -> Vec<Span<'static>> {
+    let (color, text) = if remote.error.is_some() {
+        (RED, "offline")
+    } else if remote.data.is_some() {
+        (GREEN, "online")
+    } else {
+        (YELLOW, "connecting")
+    };
+    vec![
+        Span::styled("● ", Style::default().fg(color)),
+        Span::styled(format!("{label} "), muted()),
+        Span::styled(
+            text,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ]
+}
+
+fn unit_summary(status: Option<&UnitStatus>) -> (&'static str, Color, &'static str) {
+    match status {
+        None => ("◌", MUTED, "memeriksa"),
+        Some(status) if status.active == "unknown" => ("◌", MUTED, "tidak diketahui"),
+        Some(status) if !status.installed() => ("○", MUTED, "tidak terpasang"),
+        Some(status) if status.is_active() => ("●", GREEN, "aktif"),
+        Some(status) if status.active == "failed" => ("●", RED, "gagal"),
+        Some(_) => ("○", YELLOW, "nonaktif"),
+    }
+}
+
+fn unit_spans(label: &str, status: Option<&UnitStatus>) -> Vec<Span<'static>> {
+    let (dot, color, text) = unit_summary(status);
+    vec![
+        Span::styled(format!("{dot} "), Style::default().fg(color)),
+        Span::styled(format!("{label} "), muted()),
+        Span::styled(
+            text,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ]
+}
+
+fn separator() -> Span<'static> {
+    Span::styled("  ·  ", Style::default().fg(DIM))
 }
 
 fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    if area.width < 40 || area.height < 12 {
-        let text =
-            "Terminal terlalu kecil untuk usbflow TUI (minimal 40x12). Tekan q untuk keluar.";
+    frame.render_widget(Block::default().style(base()), area);
+    if area.width < 56 || area.height < 16 {
         frame.render_widget(
-            Paragraph::new(text)
-                .style(Style::default().fg(Color::Yellow))
+            Paragraph::new("Terminal terlalu kecil (min 56x16).")
+                .style(Style::default().fg(YELLOW).bg(BG))
+                .alignment(Alignment::Center)
                 .wrap(Wrap { trim: true }),
             area,
         );
         return;
     }
-    let header = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: 1,
-    };
-    let body = Rect {
-        x: area.x,
-        y: area.y + 1,
-        width: area.width,
-        height: area.height.saturating_sub(1),
-    };
-    render_header(frame, header, app);
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    render_nav(frame, chunks[0], app);
+    render_status_bar(frame, chunks[1], app);
     match app.screen {
-        Screen::Node => render_node_screen(frame, body, app),
-        Screen::Client => render_client_screen(frame, body, app),
-        Screen::Settings => render_settings_screen(frame, body, app),
+        Screen::Node => render_node_screen(frame, chunks[2], app),
+        Screen::Client => render_client_screen(frame, chunks[2], app),
+        Screen::System => render_system_screen(frame, chunks[2], app),
+        Screen::Settings => render_settings_screen(frame, chunks[2], app),
     }
+    render_footer(frame, chunks[3], chunks[4], app);
     if app.help {
         render_help(frame, area);
     }
@@ -1840,165 +2053,163 @@ fn draw(frame: &mut Frame, app: &App) {
     }
 }
 
-fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let tab = |label: &str, active: bool| {
+fn render_nav(frame: &mut Frame, area: Rect, app: &App) {
+    let tab = |key: &str, label: &str, active: bool, dirty: bool| -> Span<'static> {
+        let mut text = format!(" {key} {label} ");
+        if dirty {
+            text.push('●');
+            text.push(' ');
+        }
         if active {
             Span::styled(
-                label.to_string(),
+                text,
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .fg(BG)
+                    .bg(ACCENT)
                     .add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::styled(label.to_string(), Style::default().fg(Color::Gray))
+            Span::styled(text, Style::default().fg(MUTED))
         }
     };
-    let (node_text, node_style) = connection_badge(&app.node);
-    let (client_text, client_style) = connection_badge(&app.client);
     let line = Line::from(vec![
         Span::styled(
-            " usbflow ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            " ◆ ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
+        Span::styled(
+            "usbflow",
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("   "),
+        tab("1", "Kirim", app.screen == Screen::Node, false),
         Span::raw(" "),
-        tab("[1] Kirim", app.screen == Screen::Node),
+        tab("2", "Terima", app.screen == Screen::Client, false),
         Span::raw(" "),
-        tab("[2] Terima", app.screen == Screen::Client),
+        tab("3", "Sistem", app.screen == Screen::System, false),
         Span::raw(" "),
         tab(
-            if app.editor.dirty {
-                "[3] Atur*"
-            } else {
-                "[3] Atur"
-            },
+            "4",
+            "Atur",
             app.screen == Screen::Settings,
+            app.editor.dirty,
         ),
-        Span::raw("  │  "),
-        Span::styled("kirim ", muted()),
-        Span::styled(node_text, node_style),
-        Span::raw("  "),
-        Span::styled("terima ", muted()),
-        Span::styled(client_text, client_style),
     ]);
-    frame.render_widget(Paragraph::new(line), area);
+    frame.render_widget(Paragraph::new(line).style(base()), area);
+}
+
+fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(link_spans("kirim", &app.node));
+    spans.push(separator());
+    spans.extend(link_spans("terima", &app.client));
+    spans.push(separator());
+    let service = app.system_status.as_ref().map(|status| &status.service);
+    spans.extend(unit_spans("service", service));
+    spans.push(separator());
+    let usbguard = app.system_status.as_ref().map(|status| &status.usbguard);
+    spans.extend(unit_spans("usbguard", usbguard));
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base()), area);
 }
 
 fn render_node_screen(frame: &mut Frame, area: Rect, app: &App) {
     let Some(snapshot) = &app.node.data else {
-        let chunks = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(4),
-            Constraint::Length(2),
-        ])
-        .split(area);
-        render_summary_line(
-            frame,
-            chunks[0],
-            format!("kirim  {}", app.node_endpoint.url),
-            app.node.error.as_deref(),
-        );
         render_unavailable(
             frame,
-            chunks[1],
+            area,
             "Kirim",
             &app.node_endpoint.url,
             app.node.error.as_deref(),
         );
-        render_footer(frame, chunks[2], app);
         return;
     };
-
     let chunks = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Min(6),
+        Constraint::Min(4),
         Constraint::Length(1),
-        Constraint::Length(6),
-        Constraint::Length(2),
+        Constraint::Length(7),
     ])
     .split(area);
+    render_node_summary(frame, chunks[0], snapshot, app.node.error.as_deref());
+    render_node_ports(frame, chunks[1], app, snapshot);
+    render_node_detail(frame, chunks[2], app, snapshot);
+    render_node_clients(frame, chunks[3], app, snapshot);
+}
 
-    let advertise = snapshot
+fn render_node_summary(
+    frame: &mut Frame,
+    area: Rect,
+    snapshot: &NodeSnapshot,
+    error: Option<&str>,
+) {
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(
+            snapshot.node.name.clone(),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {}  ·  {}", snapshot.node.node_id, snapshot.node.listen),
+            muted(),
+        ),
+    ];
+    if let Some(advertise) = snapshot
         .node
         .advertise
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .map(|value| format!("  advertise={value}"))
-        .unwrap_or_default();
-    render_summary_line(
-        frame,
-        chunks[0],
-        format!(
-            "kirim  {} ({})  v{}  usbip={}{}",
-            snapshot.node.name,
-            snapshot.node.node_id,
-            snapshot.node.version,
-            snapshot.node.listen,
-            advertise
-        ),
-        app.node.error.as_deref(),
-    );
-    render_node_ports(frame, chunks[1], app, snapshot);
-    render_node_detail(frame, chunks[2], app, snapshot);
-    render_node_clients(frame, chunks[3], app, snapshot);
-    render_footer(frame, chunks[4], app);
-}
-
-fn render_summary_line(frame: &mut Frame, area: Rect, text: String, error: Option<&str>) {
-    let mut spans = vec![Span::raw(text)];
-    if let Some(err) = error {
-        spans.push(Span::styled(
-            format!("  ! {err}"),
-            Style::default().fg(Color::Red),
-        ));
+    {
+        spans.push(Span::styled(format!("  ·  advertise {advertise}"), muted()));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    spans.push(Span::styled(
+        format!("  ·  v{}", snapshot.node.version),
+        Style::default().fg(DIM),
+    ));
+    if let Some(error) = error {
+        spans.push(Span::styled(format!("  ! {error}"), red()));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base()), area);
 }
 
 fn render_node_ports(frame: &mut Frame, area: Rect, app: &App, snapshot: &NodeSnapshot) {
     let focused = app.node_panel == NodePanel::Ports;
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style(focused))
-        .title(format!(" Port USB ({}) ", snapshot.ports.len()));
+    let block = panel_block(format!("Port USB · {}", snapshot.ports.len()), focused);
     if snapshot.ports.is_empty() {
         frame.render_widget(
-            Paragraph::new("Tidak ada port USB fisik terdeteksi.")
-                .style(muted())
-                .block(block),
+            Paragraph::new(Line::from(Span::styled("Tidak ada port USB", muted())))
+                .block(block)
+                .style(base()),
             area,
         );
         return;
     }
     let header = Row::new(vec!["ON", "PORT", "STATUS", "PERANGKAT"])
-        .style(muted().add_modifier(Modifier::BOLD));
+        .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = snapshot
         .ports
         .iter()
         .map(|port| {
             let (status, style) = local_port_status(port);
             Row::new(vec![
-                Cell::from(if port.enabled { "on" } else { "off" }).style(yes_style(port.enabled)),
-                Cell::from(port.busid.clone()),
+                Cell::from(on_off_marker(port.enabled)).style(yes_style(port.enabled)),
+                Cell::from(port.busid.clone()).style(Style::default().fg(TEXT)),
                 Cell::from(status).style(style),
                 Cell::from(device_label(port)),
             ])
         })
         .collect();
     let widths = [
-        Constraint::Length(3),
+        Constraint::Length(5),
         Constraint::Length(8),
-        Constraint::Length(14),
+        Constraint::Length(12),
         Constraint::Min(16),
     ];
     let table = Table::new(rows, widths)
         .header(header)
         .block(block)
+        .style(base())
         .column_spacing(1)
-        .row_highlight_style(highlight_style(focused));
+        .row_highlight_style(row_highlight(focused));
     let mut state = TableState::default();
     state.select(Some(app.node_port_sel));
     frame.render_stateful_widget(table, area, &mut state);
@@ -2008,61 +2219,61 @@ fn render_node_detail(frame: &mut Frame, area: Rect, app: &App, snapshot: &NodeS
     let Some(port) = snapshot.ports.get(app.node_port_sel) else {
         return;
     };
-    let mut spans = vec![Span::styled(
-        format!(" {} ", port.busid),
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    )];
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(
+            format!(" {}", port.busid),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+    ];
     if let Some(device) = &port.device {
-        spans.push(Span::raw(format!(
-            " {} {}",
-            device.vid_pid,
-            device.product.as_deref().unwrap_or("")
-        )));
+        spans.push(Span::styled(
+            format!(
+                "  {}  {}",
+                device.vid_pid,
+                device.product.as_deref().unwrap_or("")
+            ),
+            Style::default().fg(TEXT),
+        ));
         if let Some(serial) = device.serial.as_deref().filter(|value| !value.is_empty()) {
-            spans.push(Span::styled(format!("  serial={serial}"), muted()));
+            spans.push(Span::styled(format!("  serial {serial}"), muted()));
         }
         spans.push(Span::styled(
             format!(
                 "  bus {} dev {} iface {}",
                 device.busnum, device.devnum, device.interfaces
             ),
-            muted(),
+            Style::default().fg(DIM),
         ));
     } else {
-        spans.push(Span::styled(" (port kosong)", muted()));
+        spans.push(Span::styled("  kosong", muted()));
     }
     if port.is_hub {
-        spans.push(Span::styled("  [hub]", muted()));
+        spans.push(Span::styled("  hub", muted()));
     }
     if let Some(error) = &port.error {
-        spans.push(Span::styled(
-            format!("  error: {error}"),
-            Style::default().fg(Color::Red),
-        ));
+        spans.push(Span::styled(format!("  ! {error}"), red()));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base()), area);
 }
 
 fn render_node_clients(frame: &mut Frame, area: Rect, app: &App, snapshot: &NodeSnapshot) {
     let focused = app.node_panel == NodePanel::Clients;
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style(focused))
-        .title(format!(" Peer tujuan ({}) ", snapshot.clients.len()));
+    let block = panel_block(format!("Peer tujuan · {}", snapshot.clients.len()), focused);
     if snapshot.clients.is_empty() {
         frame.render_widget(
-            Paragraph::new("Belum ada peer tujuan. Tekan a untuk menambah endpoint.")
-                .style(muted())
-                .block(block),
+            Paragraph::new(Line::from(Span::styled(
+                "Belum ada peer · tekan a untuk menambah",
+                muted(),
+            )))
+            .block(block)
+            .style(base()),
             area,
         );
         return;
     }
     let header = Row::new(vec!["ENDPOINT", "STATUS", "KETERANGAN"])
-        .style(muted().add_modifier(Modifier::BOLD));
+        .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = snapshot
         .clients
         .iter()
@@ -2073,8 +2284,8 @@ fn render_node_clients(frame: &mut Frame, area: Rect, app: &App, snapshot: &Node
                 client.status.clone()
             };
             Row::new(vec![
-                Cell::from(client.endpoint.clone()),
-                Cell::from(status.clone()).style(status_style(&client.status)),
+                Cell::from(client.endpoint.clone()).style(Style::default().fg(TEXT)),
+                Cell::from(status).style(status_style(&client.status)),
                 Cell::from(client.message.clone().unwrap_or_default()).style(muted()),
             ])
         })
@@ -2087,8 +2298,9 @@ fn render_node_clients(frame: &mut Frame, area: Rect, app: &App, snapshot: &Node
     let table = Table::new(rows, widths)
         .header(header)
         .block(block)
+        .style(base())
         .column_spacing(1)
-        .row_highlight_style(highlight_style(focused));
+        .row_highlight_style(row_highlight(focused));
     let mut state = TableState::default();
     state.select(Some(app.node_client_sel));
     frame.render_stateful_widget(table, area, &mut state);
@@ -2096,73 +2308,78 @@ fn render_node_clients(frame: &mut Frame, area: Rect, app: &App, snapshot: &Node
 
 fn render_client_screen(frame: &mut Frame, area: Rect, app: &App) {
     let Some(snapshot) = &app.client.data else {
-        let chunks = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(4),
-            Constraint::Length(2),
-        ])
-        .split(area);
-        render_summary_line(
-            frame,
-            chunks[0],
-            format!("terima  {}", app.client_endpoint.url),
-            app.client.error.as_deref(),
-        );
         render_unavailable(
             frame,
-            chunks[1],
+            area,
             "Terima",
             &app.client_endpoint.url,
             app.client.error.as_deref(),
         );
-        render_footer(frame, chunks[2], app);
         return;
     };
-
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(7),
-        Constraint::Min(6),
+        Constraint::Min(4),
         Constraint::Length(1),
-        Constraint::Length(2),
     ])
     .split(area);
-
-    let online = snapshot.nodes.iter().filter(|node| node.connected).count();
-    render_summary_line(
-        frame,
-        chunks[0],
-        format!(
-            "terima  auto-approve={}  peer={} (online {})",
-            if snapshot.auto_approve { "on" } else { "off" },
-            snapshot.nodes.len(),
-            online
-        ),
-        app.client.error.as_deref(),
-    );
+    render_client_summary(frame, chunks[0], snapshot, app.client.error.as_deref());
     render_client_nodes(frame, chunks[1], app, snapshot);
     render_client_ports(frame, chunks[2], app, snapshot);
     render_client_detail(frame, chunks[3], app, snapshot);
-    render_footer(frame, chunks[4], app);
+}
+
+fn render_client_summary(
+    frame: &mut Frame,
+    area: Rect,
+    snapshot: &ClientSnapshot,
+    error: Option<&str>,
+) {
+    let online = snapshot.nodes.iter().filter(|node| node.connected).count();
+    let approve_color = if snapshot.auto_approve { GREEN } else { YELLOW };
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled("auto-approve ", muted()),
+        Span::styled(
+            if snapshot.auto_approve { "on" } else { "off" },
+            Style::default()
+                .fg(approve_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        separator(),
+        Span::styled("peer ", muted()),
+        Span::styled(snapshot.nodes.len().to_string(), Style::default().fg(TEXT)),
+        separator(),
+        Span::styled("online ", muted()),
+        Span::styled(
+            online.to_string(),
+            Style::default().fg(if online > 0 { GREEN } else { MUTED }),
+        ),
+    ];
+    if let Some(error) = error {
+        spans.push(Span::styled(format!("  ! {error}"), red()));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base()), area);
 }
 
 fn render_client_nodes(frame: &mut Frame, area: Rect, app: &App, snapshot: &ClientSnapshot) {
     let focused = app.client_panel == ClientPanel::Nodes;
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style(focused))
-        .title(format!(" Peer ({}) ", snapshot.nodes.len()));
+    let block = panel_block(format!("Peer · {}", snapshot.nodes.len()), focused);
     if snapshot.nodes.is_empty() {
         frame.render_widget(
-            Paragraph::new("Belum ada peer terhubung.")
-                .style(muted())
-                .block(block),
+            Paragraph::new(Line::from(Span::styled(
+                "Belum ada peer terhubung",
+                muted(),
+            )))
+            .block(block)
+            .style(base()),
             area,
         );
         return;
     }
     let header = Row::new(vec!["ON", "STATUS", "PEER", "ALAMAT"])
-        .style(muted().add_modifier(Modifier::BOLD));
+        .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = snapshot
         .nodes
         .iter()
@@ -2173,24 +2390,25 @@ fn render_client_nodes(frame: &mut Frame, area: Rect, app: &App, snapshot: &Clie
                 format!("{} ({})", node.name, node.node_id)
             };
             Row::new(vec![
-                Cell::from(if node.enabled { "on" } else { "off" }).style(yes_style(node.enabled)),
+                Cell::from(on_off_marker(node.enabled)).style(yes_style(node.enabled)),
                 Cell::from(node.status.clone()).style(status_style(&node.status)),
-                Cell::from(name),
+                Cell::from(name).style(Style::default().fg(TEXT)),
                 Cell::from(node.peer.clone()).style(muted()),
             ])
         })
         .collect();
     let widths = [
-        Constraint::Length(3),
-        Constraint::Length(9),
+        Constraint::Length(5),
+        Constraint::Length(10),
         Constraint::Min(12),
         Constraint::Min(12),
     ];
     let table = Table::new(rows, widths)
         .header(header)
         .block(block)
+        .style(base())
         .column_spacing(1)
-        .row_highlight_style(highlight_style(focused));
+        .row_highlight_style(row_highlight(focused));
     let mut state = TableState::default();
     state.select(Some(app.client_node_sel));
     frame.render_stateful_widget(table, area, &mut state);
@@ -2200,32 +2418,29 @@ fn render_client_ports(frame: &mut Frame, area: Rect, app: &App, snapshot: &Clie
     let focused = app.client_panel == ClientPanel::Ports;
     let selected_node = snapshot.nodes.get(app.client_node_sel);
     let title = selected_node
-        .map(|node| format!(" Port {} ({}) ", node.node_id, node.ports.len()))
-        .unwrap_or_else(|| " Port ".into());
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style(focused))
-        .title(title);
+        .map(|node| format!("Port {} · {}", node.node_id, node.ports.len()))
+        .unwrap_or_else(|| "Port".into());
+    let block = panel_block(title, focused);
     let Some(node) = selected_node else {
         frame.render_widget(
-            Paragraph::new("Pilih peer untuk melihat port-nya.")
-                .style(muted())
-                .block(block),
+            Paragraph::new(Line::from(Span::styled("Pilih peer", muted())))
+                .block(block)
+                .style(base()),
             area,
         );
         return;
     };
     if node.ports.is_empty() {
         frame.render_widget(
-            Paragraph::new("Peer ini belum melaporkan port USB.")
-                .style(muted())
-                .block(block),
+            Paragraph::new(Line::from(Span::styled("Tidak ada port", muted())))
+                .block(block)
+                .style(base()),
             area,
         );
         return;
     }
     let header = Row::new(vec!["ON", "PORT", "STATUS", "VHCI", "PERANGKAT"])
-        .style(muted().add_modifier(Modifier::BOLD));
+        .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = node
         .ports
         .iter()
@@ -2237,27 +2452,28 @@ fn render_client_ports(frame: &mut Frame, area: Rect, app: &App, snapshot: &Clie
                 .map(|attachment| attachment.vhci_port.to_string())
                 .unwrap_or_else(|| "-".into());
             Row::new(vec![
-                Cell::from(if port.client_enabled { "on" } else { "off" })
+                Cell::from(on_off_marker(port.client_enabled))
                     .style(yes_style(port.client_enabled)),
-                Cell::from(port.port.busid.clone()),
+                Cell::from(port.port.busid.clone()).style(Style::default().fg(TEXT)),
                 Cell::from(status).style(style),
-                Cell::from(vhci),
+                Cell::from(vhci).style(muted()),
                 Cell::from(device_label(&port.port)),
             ])
         })
         .collect();
     let widths = [
-        Constraint::Length(3),
+        Constraint::Length(5),
         Constraint::Length(8),
-        Constraint::Length(15),
+        Constraint::Length(12),
         Constraint::Length(4),
         Constraint::Min(16),
     ];
     let table = Table::new(rows, widths)
         .header(header)
         .block(block)
+        .style(base())
         .column_spacing(1)
-        .row_highlight_style(highlight_style(focused));
+        .row_highlight_style(row_highlight(focused));
     let mut state = TableState::default();
     state.select(Some(app.client_port_sel));
     frame.render_stateful_widget(table, area, &mut state);
@@ -2267,109 +2483,191 @@ fn render_client_detail(frame: &mut Frame, area: Rect, app: &App, snapshot: &Cli
     let Some(node) = snapshot.nodes.get(app.client_node_sel) else {
         return;
     };
-    let mut spans = vec![Span::styled(
-        format!(" {} ", node.node_id),
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    )];
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(
+            format!(" {}", node.name),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+    ];
     if let Some(port) = node.ports.get(app.client_port_sel) {
-        spans.push(Span::raw(format!(" {}", port.port.busid)));
+        spans.push(Span::styled(
+            format!("  {}", port.port.busid),
+            Style::default().fg(TEXT),
+        ));
         if let Some(device) = &port.port.device {
-            spans.push(Span::raw(format!(
-                " {} {}",
-                device.vid_pid,
-                device.product.as_deref().unwrap_or("")
-            )));
+            spans.push(Span::styled(
+                format!(
+                    "  {}  {}",
+                    device.vid_pid,
+                    device.product.as_deref().unwrap_or("")
+                ),
+                Style::default().fg(TEXT),
+            ));
         }
         if let Some(attachment) = &port.attachment {
             let mut text = format!("  vhci={} ({})", attachment.vhci_port, attachment.status);
             if !attachment.vid_pid.is_empty() {
-                text.push_str(&format!(" vid_pid={}", attachment.vid_pid));
+                text.push_str(&format!(" {}", attachment.vid_pid));
             }
             spans.push(Span::styled(text, status_style(&attachment.status)));
             if let Some(error) = &attachment.error {
-                spans.push(Span::styled(
-                    format!("  error: {error}"),
-                    Style::default().fg(Color::Red),
-                ));
+                spans.push(Span::styled(format!("  ! {error}"), red()));
             }
         }
         if let Some(error) = &port.port.error {
-            spans.push(Span::styled(
-                format!("  error: {error}"),
-                Style::default().fg(Color::Red),
-            ));
+            spans.push(Span::styled(format!("  ! {error}"), red()));
         }
     } else {
-        spans.push(Span::raw(format!(
-            " {}  peer={}  terakhir={}s",
-            node.name, node.peer, node.last_seen_secs
-        )));
+        spans.push(Span::styled(
+            format!("  peer={} · terakhir {}s", node.peer, node.last_seen_secs),
+            muted(),
+        ));
         if !node.connected {
-            spans.push(Span::styled(" (terputus)", Style::default().fg(Color::Red)));
+            spans.push(Span::styled("  terputus", red()));
         }
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base()), area);
+}
+
+fn render_system_screen(frame: &mut Frame, area: Rect, app: &App) {
+    let chunks = Layout::vertical([
+        Constraint::Min(6),
+        Constraint::Length(1),
+        Constraint::Min(6),
+    ])
+    .split(area);
+    let service = app.system_status.as_ref().map(|status| &status.service);
+    let usbguard = app.system_status.as_ref().map(|status| &status.usbguard);
+    render_unit_card(
+        frame,
+        chunks[0],
+        UnitKind::Daemon,
+        service,
+        app.system_focus == SystemFocus::Service,
+        app,
+    );
+    render_unit_card(
+        frame,
+        chunks[2],
+        UnitKind::Usbguard,
+        usbguard,
+        app.system_focus == SystemFocus::Usbguard,
+        app,
+    );
+}
+
+fn render_unit_card(
+    frame: &mut Frame,
+    area: Rect,
+    kind: UnitKind,
+    status: Option<&UnitStatus>,
+    focused: bool,
+    app: &App,
+) {
+    let (dot, color, label) = unit_summary(status);
+    let mut status_spans = vec![
+        Span::styled(
+            format!("{dot} "),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            label,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(status) = status {
+        if status.installed() {
+            let (enabled_label, enabled_color) = match status.enabled.as_str() {
+                "enabled" | "enabled-runtime" => ("enabled", GREEN),
+                "disabled" => ("disabled", MUTED),
+                "static" => ("static", MUTED),
+                "masked" => ("masked", RED),
+                _ => ("unknown", YELLOW),
+            };
+            status_spans.push(Span::styled("   ·   ", Style::default().fg(DIM)));
+            status_spans.push(Span::styled("● ", Style::default().fg(enabled_color)));
+            status_spans.push(Span::styled(
+                enabled_label,
+                Style::default().fg(enabled_color),
+            ));
+        }
+    }
+    let detail = match kind {
+        UnitKind::Daemon => {
+            let config = if is_service_config(&app.editor.path) {
+                "config default"
+            } else {
+                "config kustom"
+            };
+            format!("{DAEMON_SERVICE} · {config}")
+        }
+        UnitKind::Usbguard => {
+            let auth = if app.editor.draft.auto_authorize {
+                "on"
+            } else {
+                "off"
+            };
+            format!("{USBGUARD_SERVICE} · auto-authorize {auth}")
+        }
+    };
+    let mut lines = vec![
+        Line::from(status_spans),
+        Line::from(""),
+        Line::from(Span::styled(detail, muted())),
+    ];
+    if focused {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(" Space ", key_style()),
+            Span::styled("aktif/nonaktif   ", muted()),
+            Span::styled(" e ", key_style()),
+            Span::styled("enable/disable   ", muted()),
+            Span::styled(" p ", key_style()),
+            Span::styled("restart", muted()),
+        ]));
+    }
+    let block = panel_block(kind.label(), focused).padding(Padding::new(1, 1, 1, 0));
+    frame.render_widget(Paragraph::new(lines).block(block).style(base()), area);
 }
 
 fn render_settings_screen(frame: &mut Frame, area: Rect, app: &App) {
-    let chunks = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(6),
-        Constraint::Length(1),
-        Constraint::Length(2),
-    ])
-    .split(area);
-    let service = app.service_status.as_deref().unwrap_or_else(|| {
-        if is_service_config(&app.editor.path) {
-            "daemon: memeriksa..."
-        } else {
-            "daemon: config kustom"
-        }
-    });
-    render_summary_line(
-        frame,
-        chunks[0],
-        format!(
-            "pengaturan  {}  [{}]  {}",
-            app.editor.path.display(),
-            app.editor.status(),
-            service
-        ),
-        app.editor.warning.as_deref(),
-    );
+    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(4)]).split(area);
+    render_settings_summary(frame, chunks[0], app);
     render_config_fields(frame, chunks[1], app);
-    render_settings_actions(frame, chunks[2], app);
-    render_footer(frame, chunks[3], app);
 }
 
-fn render_settings_actions(frame: &mut Frame, area: Rect, _app: &App) {
-    let key_style = Style::default()
-        .fg(Color::Black)
-        .bg(Color::Cyan)
-        .add_modifier(Modifier::BOLD);
-    let key = |label: &'static str| Span::styled(label, key_style);
-    let label = |text: &'static str| Span::styled(text, muted());
-    let line = Line::from(vec![
+fn render_settings_summary(frame: &mut Frame, area: Rect, app: &App) {
+    let status = app.editor.status();
+    let color = match status {
+        "gagal dibaca" => RED,
+        "belum disimpan" => YELLOW,
+        "belum ada file" => MUTED,
+        _ => GREEN,
+    };
+    let mut spans = vec![
         Span::raw(" "),
-        key("[s]"),
-        label(" simpan & jalan  "),
-        key("[p]"),
-        label(" start  "),
-        key("[x]"),
-        label(" stop  "),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
+        Span::styled("config ", muted()),
+        Span::styled(
+            app.editor.path.display().to_string(),
+            Style::default().fg(TEXT),
+        ),
+        Span::styled("  ·  ", Style::default().fg(DIM)),
+        Span::styled(
+            format!("● {status}"),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(warning) = &app.editor.warning {
+        spans.push(Span::styled(format!("  ! {warning}"), red()));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base()), area);
 }
 
 fn render_config_fields(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style(true))
-        .title(" Pengaturan peer ");
-    let header = Row::new(vec!["SETELAN", "NILAI"]).style(muted().add_modifier(Modifier::BOLD));
+    let block = panel_block("Pengaturan", true);
+    let header = Row::new(vec!["SETELAN", "NILAI"])
+        .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = CONFIG_FIELDS
         .iter()
         .map(|field| {
@@ -2379,19 +2677,20 @@ fn render_config_fields(frame: &mut Frame, area: Rect, app: &App) {
             } else if value == "(tidak diset)" || value == "(tidak ada)" {
                 muted()
             } else {
-                Style::default()
+                Style::default().fg(TEXT)
             };
             Row::new(vec![
-                Cell::from(field.label()),
+                Cell::from(field.label()).style(muted()),
                 Cell::from(value).style(value_style),
             ])
         })
         .collect();
-    let table = Table::new(rows, [Constraint::Length(27), Constraint::Min(20)])
+    let table = Table::new(rows, [Constraint::Length(27), Constraint::Min(16)])
         .header(header)
         .block(block)
+        .style(base())
         .column_spacing(2)
-        .row_highlight_style(highlight_style(true));
+        .row_highlight_style(row_highlight(true));
     let mut state = TableState::default();
     state.select(Some(app.editor.selection));
     frame.render_stateful_widget(table, area, &mut state);
@@ -2400,139 +2699,137 @@ fn render_config_fields(frame: &mut Frame, area: Rect, app: &App) {
 fn render_unavailable(frame: &mut Frame, area: Rect, role: &str, url: &str, error: Option<&str>) {
     let mut lines = vec![
         Line::from(Span::styled(
-            format!("{role} daemon tidak dapat dihubungi"),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            format!("{role} belum tersambung"),
+            Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        Line::from(Span::styled(
-            url.to_string(),
-            Style::default().fg(Color::Cyan),
-        )),
+        Line::from(Span::styled(url.to_string(), Style::default().fg(ACCENT))),
     ];
-    if let Some(err) = error {
+    if let Some(error) = error {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            err.to_string(),
-            Style::default().fg(Color::Red),
-        )));
+        lines.push(Line::from(Span::styled(error.to_string(), red())));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Pastikan daemon berjalan dan URL dashboard benar.",
-        muted(),
-    )));
-    lines.push(Line::from(Span::styled(
-        "Tekan r untuk mencoba lagi.",
-        muted(),
-    )));
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Red))
-        .title(format!(" {role} "));
+    lines.push(Line::from(Span::styled("r untuk coba lagi", muted())));
+    let block = panel_block(role, false).border_style(Style::default().fg(if error.is_some() {
+        RED
+    } else {
+        BORDER
+    }));
     let paragraph = Paragraph::new(lines)
         .block(block)
+        .style(base())
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true });
     frame.render_widget(paragraph, area);
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
+fn render_footer(frame: &mut Frame, hint_area: Rect, flash_area: Rect, app: &App) {
     let hints = match (app.screen, app.node_panel, app.client_panel) {
         (Screen::Node, NodePanel::Ports, _) => {
-            "↑↓ pilih · Space on/off · Tab peer · 1/2/3 layar · ? bantuan · q keluar"
+            "↑↓ pilih · Space on/off · Tab peer · 1-4 layar · ? bantuan · q keluar"
         }
         (Screen::Node, NodePanel::Clients, _) => {
-            "↑↓ pilih · a tambah · d hapus · Tab port · 1/2/3 layar · ? · q keluar"
+            "↑↓ pilih · a tambah · d hapus · Tab port · 1-4 · ? bantuan · q keluar"
         }
         (Screen::Client, _, ClientPanel::Nodes) => {
-            "↑↓ pilih · a setujui · x tolak · Space/e on/off · d detach · Tab port"
+            "↑↓ pilih · a approve · x reject · Space on/off · d detach · Tab port"
         }
         (Screen::Client, _, ClientPanel::Ports) => {
-            "↑↓ pilih · Space attach on/off · Tab peer · 1/2/3 layar · ? · q keluar"
+            "↑↓ pilih · Space attach · Tab peer · 1-4 · ? bantuan · q keluar"
         }
+        (Screen::System, _, _) => "↑↓ pilih · 1-4 layar · ? bantuan · q keluar",
         (Screen::Settings, _, _) => {
-            "↑↓ pilih · Enter/Space ubah · 1/2/3 layar · ? bantuan · q keluar"
+            "↑↓ pilih · Enter ubah · s simpan · 1-4 layar · ? bantuan · q keluar"
         }
     };
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(hints, muted()))),
-        chunks[0],
+        Paragraph::new(Line::from(Span::styled(format!(" {hints}"), muted()))).style(base()),
+        hint_area,
     );
     let message = match app.active_flash() {
         Some(flash) => {
-            let (marker, style) = if flash.error {
-                ("✗", Style::default().fg(Color::Red))
-            } else {
-                ("✓", Style::default().fg(Color::Green))
-            };
-            Line::from(Span::styled(format!(" {marker} {}", flash.text), style))
+            let color = if flash.error { RED } else { GREEN };
+            let marker = if flash.error { "✗" } else { "✓" };
+            Line::from(Span::styled(
+                format!(" {marker} {}", flash.text),
+                Style::default().fg(color),
+            ))
         }
         None => Line::from(""),
     };
-    frame.render_widget(Paragraph::new(message), chunks[1]);
+    frame.render_widget(Paragraph::new(message).style(base()), flash_area);
 }
 
 fn render_help(frame: &mut Frame, area: Rect) {
-    let width = area.width.saturating_sub(4).clamp(40, 76);
-    let height = area.height.saturating_sub(2).clamp(10, 24);
-    let rect = centered_rect(area, width, height);
-    let section = |title: &'static str| {
+    let width = area.width.saturating_sub(4).clamp(48, 78);
+    let heading = |text: &'static str| {
         Line::from(Span::styled(
-            title,
-            Style::default().add_modifier(Modifier::BOLD),
+            text,
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ))
     };
     let lines = vec![
-        section("Umum"),
-        Line::from("  q / Ctrl-C keluar · 1/2/3 pindah layar · r segar · ? bantuan"),
+        heading("Umum"),
+        Line::from(Span::styled(
+            "  q keluar · r segar · 1 Kirim · 2 Terima · 3 Sistem · 4 Atur",
+            Style::default().fg(TEXT),
+        )),
         Line::from(""),
-        section("Layar Kirim"),
-        Line::from("  Port: Space on/off · Tab ke Peer tujuan"),
-        Line::from("  Peer tujuan: a tambah · d hapus"),
+        heading("Kirim / Terima"),
+        Line::from(Span::styled(
+            "  ↑↓ pilih · Space toggle · Tab panel",
+            Style::default().fg(TEXT),
+        )),
+        Line::from(Span::styled(
+            "  Kirim: a tambah peer · d hapus peer",
+            Style::default().fg(TEXT),
+        )),
+        Line::from(Span::styled(
+            "  Terima: a approve · x reject · d detach",
+            Style::default().fg(TEXT),
+        )),
         Line::from(""),
-        section("Layar Terima"),
-        Line::from("  Peer: a setujui · x tolak · Space/e on/off · d detach"),
-        Line::from("  Port: Space attach on/off · Tab ke Peer"),
+        heading("Sistem"),
+        Line::from(Span::styled(
+            "  Space aktif/nonaktif · e enable/disable · p restart",
+            Style::default().fg(TEXT),
+        )),
         Line::from(""),
-        section("Layar Atur"),
-        Line::from("  ↑↓ pilih · Enter/Space ubah · s simpan & jalankan"),
-        Line::from("  p start/restart · x stop"),
+        heading("Atur"),
+        Line::from(Span::styled(
+            "  Enter/Space ubah · s simpan & terapkan",
+            Style::default().fg(TEXT),
+        )),
     ];
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let rect = centered_rect(area, width, height);
     frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(" Bantuan — tekan tombol apa saja untuk menutup ");
-    let paragraph = Paragraph::new(lines)
-        .block(block)
-        .wrap(Wrap { trim: false });
-    frame.render_widget(paragraph, rect);
+    let block = panel_block("Bantuan", true);
+    frame.render_widget(Paragraph::new(lines).block(block).style(base()), rect);
 }
 
 fn render_input(frame: &mut Frame, area: Rect, input: &InputState) {
-    let width = area.width.saturating_sub(4).clamp(32, 76);
-    let rect = centered_rect(area, width, 4);
+    let width = area.width.saturating_sub(4).clamp(36, 76);
+    let rect = centered_rect(area, width, 5);
     frame.render_widget(Clear, rect);
     let title = match input.target {
-        InputTarget::AddPeer => " Tambah peer tujuan ",
-        InputTarget::Config(_) => " Ubah setelan ",
+        InputTarget::AddPeer => "Tambah peer",
+        InputTarget::Config(_) => "Ubah setelan",
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(title);
     let lines = vec![
         Line::from(Span::styled(input.prompt.as_str(), muted())),
         Line::from(vec![
-            Span::styled("> ", Style::default().fg(Color::Cyan)),
-            Span::raw(input.value.clone()),
-            Span::styled("█", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                "› ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(input.value.clone(), Style::default().fg(TEXT)),
+            Span::styled("█", Style::default().fg(ACCENT)),
         ]),
     ];
-    frame.render_widget(Paragraph::new(lines).block(block), rect);
+    let block = panel_block(title, true).padding(Padding::new(1, 1, 1, 0));
+    frame.render_widget(Paragraph::new(lines).block(block).style(base()), rect);
 }
 
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
@@ -2551,6 +2848,72 @@ mod tests {
     use super::*;
     use crate::web::{self, Request, Response};
     use std::sync::Mutex;
+
+    #[test]
+    fn unit_status_reports_installed_and_state() {
+        let missing = UnitStatus {
+            active: "inactive".into(),
+            enabled: "not-found".into(),
+        };
+        assert!(!missing.installed());
+        assert!(!missing.is_active());
+        assert!(!missing.is_enabled());
+
+        let active = UnitStatus {
+            active: "active".into(),
+            enabled: "enabled".into(),
+        };
+        assert!(active.installed());
+        assert!(active.is_active());
+        assert!(active.is_enabled());
+
+        assert!(!UnitStatus::unknown().installed());
+    }
+
+    #[test]
+    fn system_screen_keys_dispatch_unit_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let editor = ConfigEditor::load(dir.path().join("peer.toml"));
+        let send = HttpEndpoint::parse("http://127.0.0.1:8080/send").unwrap();
+        let receive = HttpEndpoint::parse("http://127.0.0.1:8080/receive").unwrap();
+        let mut app = App::new(send, receive, editor);
+        let (tx, rx) = mpsc::channel();
+        let node_force = AtomicBool::new(false);
+        let client_force = AtomicBool::new(false);
+
+        app.screen = Screen::System;
+        app.system_focus = SystemFocus::Service;
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            &tx,
+            &node_force,
+            &client_force,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ActionJob::Unit {
+                kind: UnitKind::Daemon,
+                op: UnitOp::ToggleActive,
+                ..
+            }
+        ));
+
+        app.system_focus = SystemFocus::Usbguard;
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+            &tx,
+            &node_force,
+            &client_force,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ActionJob::Unit {
+                kind: UnitKind::Usbguard,
+                op: UnitOp::ToggleEnabled,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn parses_url_variants() {

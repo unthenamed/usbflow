@@ -7,7 +7,7 @@
   ![Rust](https://img.shields.io/badge/Rust-1.75%2B-818CF8?style=flat-square&logo=rust&logoColor=white)
   ![Linux](https://img.shields.io/badge/Linux-usbip--host%20%2B%20vhci--hcd-0EA5E9?style=flat-square&logo=linux&logoColor=white)
   ![USB/IP](https://img.shields.io/badge/USB%2FIP-v1.1.1-C084FC?style=flat-square)
-  ![Tests](https://img.shields.io/badge/tests-68%20passing-22C55E?style=flat-square)
+  ![Tests](https://img.shields.io/badge/tests-70%20passing-22C55E?style=flat-square)
 
   <h3>Forward USB device antar mesin Linux secara realtime — seolah dicolok langsung.</h3>
 
@@ -38,7 +38,7 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 | **Terima** | Menerima koneksi kontrol di port bersama, melakukan approval, lalu meng-attach port remote yang aktif ke `vhci-hcd`. Setiap port remote mendapat vhci port sendiri. |
 
 - **Satu `peer.toml` dan satu port untuk kedua arah.** HTTP dashboard, kontrol peer, dan USB/IP berbagi listener TCP yang sama; satu dashboard web, satu TUI, dan satu binary `usbflow`.
-- **Semua pengaturan tersedia di TUI.** Tekan `s` di layar Pengaturan untuk validasi dan menyimpan perubahan secara atomik dengan mode `0600`. Jika config belum ada, `usbflow tui` langsung membuka layar Pengaturan.
+- **Semua pengaturan tersedia di TUI.** Tekan `s` di layar **Atur** (`4`) untuk validasi dan menyimpan perubahan secara atomik dengan mode `0600`. Jika config belum ada, `usbflow tui` langsung membuka layar Atur.
 - **Multi-device dan multi-peer.** Satu peer dapat mengirim banyak port fisik sekaligus dan menerima banyak port dari banyak peer. Handshake jaringan berjalan paralel per port; hanya langkah attach lokal yang diserialkan.
 - **Tahan replug dan mode switch.** Port tetap di-*arm* di `usbip-host/match_busid` walaupun sedang kosong. Saat device dicabut, di-replug, atau berganti mode, port tetap milik usbflow dan device baru langsung diekspor ulang.
 - **Simetris tanpa saling kunci.** Peer menolak koneksi kontrol yang membawa `peer_id`-nya sendiri, jadi salah konfigurasi endpoint diri tidak akan membuat device ter-attach balik ke mesin asal. Untuk saling kirim, daftarkan endpoint port bersama satu sama lain di `peers`; peer yang hanya menerima cukup tidak mengisi `peers`, dan peer yang hanya mengirim cukup tidak perlu didaftarkan di peer lain.
@@ -50,7 +50,7 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 | **Peer dua arah** | Setiap instance bisa mengirim port lokal dan menerima port remote sekaligus. |
 | **USB/IP v1.1.1** | Wire-compatible dengan `usbip` Linux; socket diserahkan ke kernel `usbip-host` + `vhci-hcd`. |
 | **Ekspor per port fisik** | Pre-arm `match_busid`, auto-klaim saat device muncul, tetap siap saat replug, driver asli dipulihkan saat port dinonaktifkan. |
-| **Konfigurasi dari TUI** | Semua field `peer.toml` dapat diubah dan disimpan dari terminal dengan validasi sebelum menulis file. TUI juga bisa start/restart/stop service `usbflow-peer`. |
+| **Konfigurasi dari TUI** | Semua field `peer.toml` dapat diubah dan disimpan dari terminal dengan validasi sebelum menulis file. TUI juga menampilkan status serta mengontrol service `usbflow-peer` dan `usbguard`. |
 | **Dashboard gabungan** | Halaman Kirim dan Terima dalam satu endpoint HTTP, dengan API `/send/api/...` dan `/receive/api/...`. |
 | **Protokol kontrol** | Newline-delimited JSON di atas TCP pada port bersama yang sama dengan USB/IP dan HTTP, push state agar reattach tidak menunggu polling. |
 | **Deteksi cepat** | Uevent netlink dengan polling fallback, ditambah deteksi vhci mati dan attach ulang otomatis setelah peer restart atau sesi USB/IP putus. |
@@ -191,7 +191,7 @@ sudo install -m 0644 deploy/usbflow-peer.service /etc/systemd/system/usbflow-pee
 sudo systemctl daemon-reload
 ```
 
-Perintah di atas sama dengan isi `make install` (`sudo make install` juga bisa dipakai jika `cargo` tersedia di `PATH` root). `daemon-reload` diperlukan agar systemd membaca unit yang baru dipasang. File config tidak dibuat otomatis — buat melalui `sudo usbflow tui` lalu simpan dari layar Pengaturan.
+Perintah di atas sama dengan isi `make install` (`sudo make install` juga bisa dipakai jika `cargo` tersedia di `PATH` root). `daemon-reload` diperlukan agar systemd membaca unit yang baru dipasang. File config tidak dibuat otomatis — buat melalui `sudo usbflow tui` lalu simpan dari layar Atur.
 
 ### 3. Siapkan jaringan tepercaya
 
@@ -207,12 +207,12 @@ Misalkan VPS berada di `10.8.0.1` dan laptop di `10.8.0.3` (contoh alamat WireGu
 sudo usbflow tui
 ```
 
-1. Jika `/etc/usbflow/peer.toml` belum ada, TUI langsung terbuka di layar **Pengaturan** (tab `[3] Atur`).
+1. Jika `/etc/usbflow/peer.toml` belum ada, TUI langsung terbuka di layar **Atur** (tab `4`).
 2. Pilih baris dengan `↑`/`↓` atau `j`/`k`, tekan `Enter`/`Space` untuk mengubah:
    - `Peer ID`, `Nama`, `Listen (satu port)`, `Advertise`, `Peer tujuan`, `State dir`
    - `Auto-approve`, `Auto-attach`, `Offline grace`, `Retry`, `Handshake timeout`, `Max sessions`, `Poll sesi`, `Modprobe`, `Auto-authorize (USBGuard)`, `Log level`
 3. Tekan `s` untuk validasi dan menyimpan ke `peer.toml` (mode `0600`). Untuk config default `/etc/usbflow/peer.toml`, TUI otomatis meng-*enable* lalu start/restart service `usbflow-peer` sehingga perubahan langsung berlaku. Jika config belum valid, config tetap tersimpan tetapi daemon tidak dijalankan dan errornya ditampilkan di TUI.
-4. Di layar Pengaturan, `p` menjalankan ulang/start service dan `x` menghentikan service. `p`/`x` hanya mengelola config default `/etc/usbflow/peer.toml`; simpan perubahan dengan `s` sebelum menekan `p`.
+4. Layar **Sistem** (`3`) menampilkan status dan kontrol `usbflow-peer` serta `usbguard`: `Space`/`Enter` aktif/nonaktif, `e` enable/disable saat boot, `p` restart. Kontrol `usbflow-peer` hanya untuk config default `/etc/usbflow/peer.toml`; simpan perubahan dengan `s` lebih dulu.
 5. Keluar dengan `q`.
 
 Contoh config untuk laptop (`10.8.0.3`) yang bertukar port dua arah dengan VPS (`10.8.0.1`):
@@ -231,7 +231,7 @@ Di VPS, tukar alamatnya (`listen = "10.8.0.1:3240"` dan `peers = ["10.8.0.3:3240
 
 ### 5. Jalankan daemon
 
-TUI sudah otomatis meng-*enable* dan menjalankan service saat config default disimpan, dan layar Pengaturan punya tombol keyboard `p` (start/restart) serta `x` (stop). Untuk menjalankan atau memeriksa secara manual:
+TUI sudah otomatis meng-*enable* dan menjalankan service saat config default disimpan, dan layar Sistem punya tombol keyboard untuk mengontrol `usbflow-peer` maupun `usbguard`. Untuk menjalankan atau memeriksa secara manual:
 
 ```bash
 # Sebagai service
@@ -272,7 +272,7 @@ Semua perintah menerima `--config <path>` (default `/etc/usbflow/peer.toml`, env
 
 ## TUI
 
-`usbflow tui` adalah **client HTTP** ke dashboard peer (`/send/api/...` dan `/receive/api/...`) sekaligus editor config lokal. Tampilannya ringkas dalam tiga layar — **Kirim**, **Terima**, dan **Atur** — dengan tabel status yang diringkas dan semua setelan tetap bisa diubah. Untuk config default `/etc/usbflow/peer.toml`, TUI juga mengontrol service systemd `usbflow-peer`; TUI sendiri tidak menulis sysfs secara langsung.
+`usbflow tui` adalah **client HTTP** ke dashboard peer (`/send/api/...` dan `/receive/api/...`) sekaligus editor config lokal. Tampilannya ringkas dalam empat layar — **Kirim**, **Terima**, **Sistem**, dan **Atur** — dengan strip status untuk kirim, terima, `service`, dan `usbguard`. Untuk config default `/etc/usbflow/peer.toml`, TUI juga mengontrol service systemd `usbflow-peer` dan `usbguard`; TUI sendiri tidak menulis sysfs secara langsung.
 
 ```bash
 sudo usbflow tui                         # config default /etc/usbflow/peer.toml
@@ -284,16 +284,18 @@ usbflow tui --refresh-ms 300
 
 | Layar / panel | Tombol | Aksi |
 | :--- | :--- | :--- |
-| Global | `1` / `2` / `3` | Pindah layar Kirim / Terima / Pengaturan |
+| Global | `1` / `2` / `3` / `4` | Pindah layar Kirim / Terima / Sistem / Atur |
 | Global | `s` | Validasi dan simpan setelan ke file config; untuk config default otomatis enable + start/restart `usbflow-peer` |
-| Pengaturan | `p` | Start/restart service `usbflow-peer` (config default, setelah perubahan disimpan) |
-| Pengaturan | `x` | Stop service `usbflow-peer` (service tetap enabled) |
-| Global | `Tab` / `Shift-Tab` | Pindah fokus panel (layar Kirim/Terima) |
+| Sistem | `↑` `↓` / `j` `k` | Pilih `usbflow-peer` atau `usbguard` |
+| Sistem | `Space` / `Enter` | Aktifkan atau hentikan unit terpilih |
+| Sistem | `e` | Enable/disable unit terpilih saat boot |
+| Sistem | `p` | Restart unit terpilih |
+| Global | `Tab` / `Shift-Tab` | Pindah fokus panel (Kirim/Terima) atau kartu unit (Sistem) |
 | Global | `↑` `↓` atau `j` `k` | Pindah pilihan |
 | Global | `r` | Segarkan sekarang (polling latar juga berjalan) |
 | Global | `?` | Bantuan; `q` / `Ctrl-C` keluar |
-| Pengaturan | `Enter` / `Space` | Ubah setelan atau toggle on/off |
-| Pengaturan | `↑` `↓` / `j` `k` | Pindah baris setelan |
+| Atur | `Enter` / `Space` | Ubah setelan atau toggle on/off |
+| Atur | `↑` `↓` / `j` `k` | Pindah baris setelan |
 | Kirim · Port USB | `Space` / `Enter` | Aktif/nonaktifkan ekspor port fisik |
 | Kirim · Peer tujuan | `a` / `d` | Tambah endpoint peer tujuan / hapus endpoint terpilih |
 | Terima · Peer | `a` / `x` | Setujui / tolak peer |
@@ -301,7 +303,7 @@ usbflow tui --refresh-ms 300
 | Terima · Peer | `d` | Detach semua device milik peer |
 | Terima · Port | `Space` / `Enter` | Aktif/nonaktifkan auto-attach port |
 
-Header menampilkan status `online`/`offline` kedua sisi; `[3] Atur*` berarti ada perubahan config yang belum disimpan. Baris ringkasan Pengaturan menampilkan status service (`active`/`inactive` dan `enabled`/`disabled`). Jika salah satu endpoint tidak dapat dihubungi, layar itu menampilkan error dan terus mencoba ulang; layar Pengaturan tetap bisa dipakai.
+Strip status di bawah tab menampilkan status `online`/`offline` kirim dan terima serta state `service` dan `usbguard` (termasuk `tidak terpasang`). Tab `4 Atur●` berarti ada perubahan config yang belum disimpan. Layar Sistem menampilkan status aktif dan enabled tiap unit; jika `usbguard` belum terpasang, kontrolnya menampilkan pesan jelas. Jika salah satu endpoint tidak dapat dihubungi, layar itu menampilkan error dan terus mencoba ulang; layar Atur tetap bisa dipakai.
 
 ## Perilaku yang perlu diketahui
 
@@ -360,13 +362,13 @@ sudo usbflow ports --config /etc/usbflow/peer.toml
 
 | Gejala | Penyebab / solusi |
 | :--- | :--- |
-| `config ... belum ada` | Jalankan `sudo usbflow tui`, isi layar Pengaturan (`3`), tekan `s`. Untuk config default, TUI otomatis enable dan start service `usbflow-peer`; untuk foreground/custom jalankan `sudo usbflow --config <path>`. |
+| `config ... belum ada` | Jalankan `sudo usbflow tui`, isi layar Atur (`4`), tekan `s`. Untuk config default, TUI otomatis enable dan start service `usbflow-peer`; untuk foreground/custom jalankan `sudo usbflow --config <path>`. |
 | `vhci-hcd is not available` | `sudo modprobe vhci-hcd`; jika modul tidak ada pasang paket modul kernel (`linux-modules-extra-$(uname -r)` di Debian/Ubuntu, `kernel-modules-extra` di Fedora). Paket CLI `usbip` tidak diperlukan. |
 | `usbip-host is not available` | `sudo modprobe usbip-host`; cek `ls /sys/bus/usb/drivers/usbip-host`. Jika modul tidak ada, pasang paket modul kernel seperti di atas. |
 | Peer di dashboard/TUI `offline` atau log `connection timed out` | Cek VPN dulu: `sudo wg show` (harus ada handshake baru) atau status Tailscale. Pastikan firewall mengizinkan TCP `3240` (port bersama) dari subnet VPN, lalu cek `systemctl status usbflow-peer` dan `sudo usbflow check` di peer tujuan. |
 | Android ADB tetap `present`/`exported` lalu hilang | Pastikan `usbguard` terpasang/aktif dan aturan `block with-interface one-of { ff:42:01 }` berada sebelum `allow`; `auto_authorize` di config harus `true`. Lihat [Android ADB](#android-adb-usb-debugging). |
 | `Connection refused` | Daemon belum jalan, bind ke IP VPN yang salah, atau firewall. |
-| Peer tidak muncul di Terima | Peer pengirim harus mendial `listen` peer penerima; cek `peers` di layar Pengaturan dan `journalctl -u usbflow-peer -f`. |
+| Peer tidak muncul di Terima | Peer pengirim harus mendial `listen` peer penerima; cek `peers` di layar Atur dan `journalctl -u usbflow-peer -f`. |
 | Device tidak muncul setelah attach | Cek `dmesg`, `usbflow tui` layar Terima, dan `usbip_status`. |
 | Attach sukses tapi device lambat/putus | Latensi/bandwidth; USB/IP tidak cocok untuk isochronous berat di link jauh. |
 | `no free vhci port` | Tambah controller vhci atau kurangi attachment aktif; lihat `vhci/status`. |
