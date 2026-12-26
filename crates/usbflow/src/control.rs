@@ -1,9 +1,9 @@
 //! Control channel between a node and a client.
 //!
-//! This is a newline-delimited JSON protocol carried over TCP, authenticated
-//! with the same `USBFLOW/1 AUTH <token>` preamble as USB/IP. It exists so a
-//! node can push a device change to the client immediately instead of waiting
-//! for a poll. The USB data plane remains USB/IP + kernel.
+//! This is a newline-delimited JSON protocol carried over TCP on the same
+//! shared peer port as USB/IP and HTTP. It exists so a node can push a device
+//! change to the client immediately instead of waiting for a poll. The USB
+//! data plane remains USB/IP + kernel.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;

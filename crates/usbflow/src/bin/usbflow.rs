@@ -45,7 +45,7 @@ struct Cli {
 enum Command {
     /// Interactive TUI: configure settings, then monitor and control the peer.
     Tui {
-        /// Dashboard base URL (default: derived from `web_listen` in the config).
+        /// Dashboard base URL (default: derived from `listen` in the config).
         #[arg(long)]
         url: Option<String>,
         /// Dashboard refresh interval in milliseconds.
@@ -107,8 +107,8 @@ fn real_main() -> Result<ExitCode> {
         Some(Command::Tui { url, refresh_ms }) => {
             let base = match url {
                 Some(url) => url,
-                None => usbflow::tui::web_url_from_config(&cli.config, "http://127.0.0.1:8080")
-                    .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
+                None => usbflow::tui::web_url_from_config(&cli.config, "http://127.0.0.1:3240")
+                    .unwrap_or_else(|_| "http://127.0.0.1:3240".to_string()),
             };
             let (send, receive) = usbflow::tui::peer_role_urls(&base);
             usbflow::tui::run(TuiOptions {
@@ -149,9 +149,7 @@ fn peer_check(cfg: &PeerConfig, path: &Path) -> Result<ExitCode> {
     }
     println!("config ok: {}", path.display());
     println!("peer_id: {}", cfg.peer_id());
-    println!("usbip: {}", cfg.usbip_listen);
-    println!("control: {}", cfg.control_listen);
-    println!("web: {}", cfg.web_listen);
+    println!("listen: {}", cfg.listen);
     println!("peers: {:?}", cfg.peers);
     Ok(ExitCode::SUCCESS)
 }

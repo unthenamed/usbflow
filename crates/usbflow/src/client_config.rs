@@ -1,7 +1,7 @@
 //! Internal receiving-side configuration derived from `PeerConfig`.
 //!
-//! A *client* accepts control connections from nodes, shows them in its web
-//! dashboard and attaches the selected node ports to the local `vhci-hcd`.
+//! A *client* accepts control connections from peers, shows them in its
+//! dashboard and attaches the selected peer ports to the local `vhci-hcd`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -9,24 +9,15 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use crate::config::{parse_toml, AuthConfig, DEFAULT_MIN_TOKEN_LEN};
+use crate::config::parse_toml;
 
 pub const DEFAULT_CLIENT_CONFIG: &str = "/etc/usbflow/client.toml";
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
-    /// Control listener. Put this on the WireGuard/Tailscale address.
-    #[serde(default = "default_listen")]
-    pub listen: String,
-
-    /// Web dashboard. Defaults to localhost; use an SSH tunnel or bind it to
-    /// the VPN address.
-    #[serde(default = "default_web")]
-    pub web_listen: String,
-
-    /// Accept any node that presents the shared token. Approval can still be
-    /// revoked in the dashboard.
+    /// Accept any peer that connects. Approval can still be revoked in the
+    /// dashboard.
     #[serde(default = "default_true")]
     pub auto_approve: bool,
 
@@ -34,7 +25,7 @@ pub struct ClientConfig {
     #[serde(default = "default_true")]
     pub auto_attach: bool,
 
-    /// Keep a disconnected node in the UI for this long before detaching its
+    /// Keep a disconnected peer in the UI for this long before detaching its
     /// devices. This absorbs short control-channel reconnects.
     #[serde(default = "default_grace")]
     pub offline_grace_secs: u64,
@@ -60,17 +51,11 @@ pub struct ClientConfig {
     /// presenting the same id is this host dialing itself and is rejected.
     #[serde(default)]
     pub self_id: Option<String>,
-
-    /// Shared secret used for both control and USB/IP.
-    #[serde(default)]
-    pub auth: AuthConfig,
 }
 
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
-            listen: default_listen(),
-            web_listen: default_web(),
             auto_approve: true,
             auto_attach: true,
             offline_grace_secs: default_grace(),
@@ -80,7 +65,6 @@ impl Default for ClientConfig {
             modprobe: true,
             log_level: None,
             self_id: None,
-            auth: AuthConfig::default(),
         }
     }
 }
@@ -95,38 +79,13 @@ impl ClientConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.listen
-            .parse::<std::net::SocketAddr>()
-            .with_context(|| format!("invalid listen address {:?}", self.listen))?;
-        self.web_listen
-            .parse::<std::net::SocketAddr>()
-            .with_context(|| format!("invalid web_listen {:?}", self.web_listen))?;
         if self.handshake_timeout_secs == 0 {
             bail!("`handshake_timeout_secs` must be greater than zero");
         }
         if self.retry_ms == 0 {
             bail!("`retry_ms` must be greater than zero");
         }
-        if self.auth.min_token_len < DEFAULT_MIN_TOKEN_LEN {
-            bail!("auth.min_token_len must be at least {DEFAULT_MIN_TOKEN_LEN}");
-        }
-        self.token()?;
         Ok(())
-    }
-
-    pub fn token(&self) -> Result<String> {
-        let token = self
-            .auth
-            .resolved_token()?
-            .context("client config needs [auth] token or token_file")?;
-        if token.len() < DEFAULT_MIN_TOKEN_LEN.max(self.auth.min_token_len) {
-            bail!(
-                "auth token is too short ({} < {} bytes); use `openssl rand -hex 32`",
-                token.len(),
-                DEFAULT_MIN_TOKEN_LEN.max(self.auth.min_token_len)
-            );
-        }
-        Ok(token)
     }
 
     pub fn retry(&self) -> std::time::Duration {
@@ -138,12 +97,6 @@ impl ClientConfig {
     }
 }
 
-fn default_listen() -> String {
-    "127.0.0.1:3241".into()
-}
-fn default_web() -> String {
-    "127.0.0.1:8081".into()
-}
 fn default_true() -> bool {
     true
 }

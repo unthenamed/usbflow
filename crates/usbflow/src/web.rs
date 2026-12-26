@@ -146,6 +146,16 @@ fn configured_host(addr: &str) -> Option<String> {
     }
 }
 
+/// Serve one HTTP connection accepted by a shared listener.
+pub(crate) fn handle_connection(
+    stream: TcpStream,
+    handler: Handler,
+    listen_addr: &str,
+) -> Result<()> {
+    let host_hint = configured_host(listen_addr);
+    handle(stream, handler, &host_hint)
+}
+
 fn handle(stream: TcpStream, handler: Handler, host_hint: &Option<String>) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(10))).ok();

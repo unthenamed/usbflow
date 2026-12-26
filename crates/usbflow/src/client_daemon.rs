@@ -1,4 +1,4 @@
-//! Client daemon: accepts nodes, tracks their ports and attaches the selected
+//! Client daemon: handles node control connections accepted by the shared peer listener, tracks their ports and attaches the selected
 //! ones to the local `vhci-hcd`.
 //!
 //! The client is passive on the control channel: nodes dial in, so a node
@@ -8,9 +8,9 @@
 //! device is detached and the new one attached immediately.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,13 +18,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{self, FirstPacket};
 use crate::client;
 use crate::client_config::ClientConfig;
 use crate::control::{self, ClientMsg, JsonStream, NodeMsg, PortState};
 use crate::daemon_state::{load_or_default, save, AttachmentRecord, ClientState};
 use crate::system;
-use crate::web::{self, Request, Response};
+use crate::web::{Request, Response};
 
 const ATTACH_TICK: Duration = Duration::from_millis(100);
 const MAX_NODE_CONNECTIONS: usize = 64;
@@ -153,7 +152,6 @@ struct AttachmentView {
 
 pub struct ClientDaemon {
     cfg: ClientConfig,
-    token: String,
     state: Mutex<ClientState>,
     nodes: Mutex<BTreeMap<String, NodeRecord>>,
     slots: Mutex<BTreeMap<String, Slot>>,
@@ -164,22 +162,22 @@ pub struct ClientDaemon {
     attach_lock: Mutex<()>,
     shutdown: Arc<AtomicBool>,
     version: AtomicU64,
+    active_nodes: AtomicUsize,
     sys_root: PathBuf,
-    serve_web: bool,
 }
 
 impl ClientDaemon {
     pub fn new(cfg: ClientConfig) -> Result<Arc<Self>> {
-        Self::new_inner(cfg, true)
+        Self::new_inner(cfg)
     }
 
-    /// Build the receive side without its own HTTP listener; used by the
-    /// symmetric peer daemon, which serves one combined dashboard/API.
+    /// Build the receive side for the symmetric peer daemon, which owns the
+    /// one shared listener for HTTP, control and USB/IP.
     pub(crate) fn new_embedded(cfg: ClientConfig) -> Result<Arc<Self>> {
-        Self::new_inner(cfg, false)
+        Self::new_inner(cfg)
     }
 
-    fn new_inner(cfg: ClientConfig, serve_web: bool) -> Result<Arc<Self>> {
+    fn new_inner(cfg: ClientConfig) -> Result<Arc<Self>> {
         cfg.validate()?;
         if !system::sysfs_available() {
             anyhow::bail!("/sys/bus/usb is missing: the client daemon needs Linux sysfs");
@@ -187,7 +185,6 @@ impl ClientDaemon {
         if !system::is_root() {
             anyhow::bail!("usbflow must run as root to attach devices to vhci-hcd");
         }
-        let token = cfg.token()?;
         let mut state: ClientState = load_or_default(&cfg.state_file)?;
         // Config is authoritative when it changes: clear the dashboard
         // override so the edited `peer.toml` value takes effect on restart.
@@ -197,7 +194,6 @@ impl ClientDaemon {
             }
         }
         Ok(Arc::new(Self {
-            token,
             state: Mutex::new(state),
             nodes: Mutex::new(BTreeMap::new()),
             slots: Mutex::new(BTreeMap::new()),
@@ -206,8 +202,8 @@ impl ClientDaemon {
             attach_lock: Mutex::new(()),
             shutdown: Arc::new(AtomicBool::new(false)),
             version: AtomicU64::new(1),
+            active_nodes: AtomicUsize::new(0),
             sys_root: PathBuf::from("/sys"),
-            serve_web,
             cfg,
         }))
     }
@@ -225,31 +221,11 @@ impl ClientDaemon {
         // occupied, so start from a clean controller and let the normal attach
         // loop recreate only what the nodes currently advertise.
         self.cleanup_stale_vhci();
-
-        let addr: SocketAddr = self.cfg.listen.parse().context("invalid listen address")?;
-        let listener = TcpListener::bind(addr)
-            .with_context(|| format!("cannot listen for nodes on {addr}"))?;
-        listener.set_nonblocking(true)?;
-        let bound = listener.local_addr().unwrap_or(addr);
         tracing::info!(
-            listen = %bound,
             auto_approve = self.auto_approve(),
             auto_attach = self.cfg.auto_attach,
-            "usbflow receive control listener ready"
+            "usbflow receive side ready"
         );
-
-        if self.serve_web {
-            let web_handler: web::Handler = {
-                let this = Arc::clone(&self);
-                Arc::new(move |req| this.handle_http(req))
-            };
-            let web_addr = web::serve(
-                &self.cfg.web_listen,
-                web_handler,
-                Arc::clone(&self.shutdown),
-            )?;
-            tracing::info!(url = %format!("http://{web_addr}/"), "client dashboard");
-        }
 
         let attach = {
             let this = Arc::clone(&self);
@@ -265,33 +241,8 @@ impl ClientDaemon {
                 })?
         };
 
-        let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
         while !self.shutdown.load(Ordering::Relaxed) {
-            workers.retain(|handle| !handle.is_finished());
-            match listener.accept() {
-                Ok((stream, peer)) => {
-                    if workers.len() >= MAX_NODE_CONNECTIONS {
-                        tracing::warn!(%peer, "control connection limit reached");
-                        drop(stream);
-                        continue;
-                    }
-                    let this = Arc::clone(&self);
-                    match thread::Builder::new()
-                        .name(format!("usbflow-node-{peer}"))
-                        .spawn(move || this.handle_node(stream, peer))
-                    {
-                        Ok(handle) => workers.push(handle),
-                        Err(err) => tracing::warn!(error = %err, "cannot spawn node handler"),
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(100));
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "control accept failed");
-                    thread::sleep(Duration::from_millis(200));
-                }
-            }
+            thread::sleep(Duration::from_millis(100));
         }
 
         tracing::info!("stopping client; detaching devices");
@@ -299,9 +250,6 @@ impl ClientDaemon {
         // detaching, otherwise a late attachment can survive shutdown.
         let _ = attach.join();
         self.detach_all();
-        for handle in workers {
-            let _ = handle.join();
-        }
         Ok(())
     }
 
@@ -440,25 +388,31 @@ impl ClientDaemon {
 
     // ---------------------------------------------------------------- control
 
-    fn handle_node(self: Arc<Self>, stream: TcpStream, peer: SocketAddr) {
-        if let Err(err) = self.handle_node_inner(stream, peer) {
+    pub(crate) fn handle_node_connection(self: &Arc<Self>, stream: TcpStream, peer: SocketAddr) {
+        if self.active_nodes.fetch_add(1, Ordering::Relaxed) >= MAX_NODE_CONNECTIONS {
+            self.active_nodes.fetch_sub(1, Ordering::Relaxed);
+            tracing::warn!(%peer, "control connection limit reached");
+            return;
+        }
+        struct ActiveGuard<'a>(&'a AtomicUsize);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _guard = ActiveGuard(&self.active_nodes);
+        if let Err(err) = self.handle_node_stream(stream, peer) {
             tracing::debug!(%peer, error = %err, "node connection ended");
         }
     }
 
-    fn handle_node_inner(&self, mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
+    fn handle_node_stream(&self, stream: TcpStream, peer: SocketAddr) -> Result<()> {
         stream
             .set_read_timeout(Some(Duration::from_secs(self.cfg.handshake_timeout_secs)))
             .ok();
         stream
             .set_write_timeout(Some(Duration::from_secs(self.cfg.handshake_timeout_secs)))
             .ok();
-        match auth::server_handshake(&mut stream, true, Some(&self.token)) {
-            Ok(FirstPacket::Authenticated) => {}
-            Ok(FirstPacket::Op(_)) => anyhow::bail!("node did not authenticate"),
-            Err(err) => return Err(err).context("node authentication failed"),
-        }
-        tracing::info!(%peer, "node authenticated");
 
         let writer = stream.try_clone().context("cannot clone control socket")?;
         let link = Arc::new(NodeLink {
@@ -946,7 +900,6 @@ impl ClientDaemon {
         let imported = match client::prepare_import(
             &endpoint,
             &port.busid,
-            Some(&self.token),
             timeout,
             &self.sys_root,
             self.cfg.modprobe,

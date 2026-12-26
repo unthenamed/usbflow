@@ -1,8 +1,6 @@
 //! Environment checks with actionable hints.
 
-use std::fs;
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 
 use crate::config::Config;
 use crate::sysfs::Sysfs;
@@ -108,38 +106,6 @@ pub fn run_checks(cfg: Option<&Config>) -> Vec<Check> {
         } else {
             Check::ok("ACL", format!("allow={:?} deny={:?}", cfg.allow, cfg.deny))
         });
-
-        if cfg.auth.required {
-            checks.push(Check::ok("auth", "token required before USB/IP handshake"));
-        } else {
-            checks.push(Check::warn(
-                "auth",
-                "no token required; only expose the port over WireGuard/Tailscale/localhost",
-            ));
-        }
-
-        if let Some(path) = &cfg.auth.token_file {
-            match fs::metadata(path) {
-                Ok(meta) => {
-                    let mode = meta.permissions().mode() & 0o777;
-                    if mode & 0o077 != 0 {
-                        checks.push(Check::warn(
-                            "token file",
-                            format!("{} is mode {mode:o}; use chmod 600", path.display()),
-                        ));
-                    } else {
-                        checks.push(Check::ok(
-                            "token file",
-                            format!("{} is mode {mode:o}", path.display()),
-                        ));
-                    }
-                }
-                Err(err) => checks.push(Check::fail(
-                    "token file",
-                    format!("cannot read {}: {err}", path.display()),
-                )),
-            }
-        }
 
         match cfg.listen_addr() {
             Ok(addr) => match TcpListener::bind(addr) {

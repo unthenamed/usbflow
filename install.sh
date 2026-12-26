@@ -41,7 +41,7 @@ Opsi:
   --src <dir>       Build dari checkout lokal yang sudah ada (tidak clone).
   -h, --help        Tampilkan bantuan ini.
 
-Config /etc/usbflow/peer.toml dan token yang sudah ada tidak pernah ditimpa.
+Config /etc/usbflow/peer.toml yang sudah ada tidak pernah ditimpa.
 Script memakai `sudo` bila dijalankan sebagai user biasa.
 EOF
 }

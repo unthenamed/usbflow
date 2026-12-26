@@ -80,15 +80,14 @@
   <span class="sub" id="peer-sub">memuat…</span>
   <div class="switch">
     <label><input type="checkbox" id="auto-approve">
-      auto-approve peer bertoken valid</label>
+      auto-approve peer baru</label>
     <button id="refresh-btn">Segarkan</button>
   </div>
 </header>
 <main>
   <div class="cards">
     <div class="card"><div class="label">Peer ID</div><div class="value" id="peer-id">—</div></div>
-    <div class="card"><div class="label">USB/IP listen</div><div class="value" id="usbip">—</div></div>
-    <div class="card"><div class="label">Kontrol listen</div><div class="value" id="control">—</div></div>
+    <div class="card"><div class="label">Listen (satu port)</div><div class="value" id="listen">—</div></div>
     <div class="card"><div class="label">Port lokal aktif</div><div class="value" id="local-count">0</div></div>
     <div class="card"><div class="label">Peer remote online</div><div class="value" id="peer-count">0</div></div>
     <div class="card"><div class="label">Device ter-attach</div><div class="value" id="attach-count">0</div></div>
@@ -105,7 +104,7 @@
     <h2>Tujuan pengiriman (peer yang mendial)</h2>
     <div id="links"></div>
     <div class="row" style="margin-top:12px">
-      <input type="text" id="peer-input" placeholder="10.8.0.2:3241">
+      <input type="text" id="peer-input" placeholder="10.8.0.2:3240">
       <button class="primary" id="add-link-btn">Tambah peer tujuan</button>
     </div>
     <p class="hint">Peer ini akan mendial endpoint kontrol peer tujuan dan menerbitkan port lokal.
@@ -116,7 +115,7 @@
   <section>
     <h2>Terima — port dari peer lain</h2>
     <div id="remote-nodes"></div>
-    <p class="hint">Peer yang punya token valid akan muncul di sini. Setujui peer untuk
+    <p class="hint">Peer yang terhubung akan muncul di sini. Setujui peer untuk
       mengizinkannya, lalu aktifkan port yang ingin dipakai. Port yang sedang berganti
       mode di-detach dan di-attach ulang otomatis; setiap port memakai vhci sendiri.</p>
   </section>
@@ -273,8 +272,7 @@ function render() {
   const remote = state.remote;
   $('peer-id').textContent = state.peer.peer_id;
   $('peer-sub').textContent = `${state.peer.name} · v${state.peer.version}`;
-  $('usbip').textContent = state.peer.usbip_listen;
-  $('control').textContent = state.peer.control_listen;
+  $('listen').textContent = state.peer.listen;
   $('local-count').textContent = local.ports.filter((p) => p.enabled).length;
   $('peer-count').textContent = remote.nodes.filter((n) => n.connected).length;
   $('attach-count').textContent = remote.nodes.reduce(

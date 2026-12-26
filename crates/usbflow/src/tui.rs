@@ -35,10 +35,9 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::client::Endpoint;
-use crate::config::{parse_toml, AuthConfig, DEFAULT_MIN_TOKEN_LEN};
+use crate::config::parse_toml;
 use crate::control::PortState;
 use crate::peer_config::PeerConfig;
-use crate::system;
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(1500);
 const POST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,7 +57,7 @@ pub fn peer_role_urls(base: &str) -> (String, String) {
     (format!("{base}/send"), format!("{base}/receive"))
 }
 
-/// Convert a configured `web_listen` address into a browsable URL.
+/// Convert a configured `listen` address into a browsable URL.
 pub fn url_from_listen(listen: &str) -> String {
     match listen.parse::<SocketAddr>() {
         Ok(addr) => {
@@ -81,22 +80,22 @@ pub fn url_from_listen(listen: &str) -> String {
     }
 }
 
-/// Read only `web_listen` from the peer config so the TUI can derive the
-/// dashboard URL without requiring the token file to be readable.
+/// Read only `listen` from the peer config so the TUI can derive the
+/// dashboard URL even when the file is not fully valid yet.
 pub fn web_url_from_config(path: &Path, default_url: &str) -> Result<String> {
     if !path.exists() {
         return Ok(default_url.to_string());
     }
     #[derive(Deserialize, Default)]
-    struct WebOnly {
+    struct ListenOnly {
         #[serde(default)]
-        web_listen: Option<String>,
+        listen: Option<String>,
     }
     let raw = fs::read_to_string(path)
         .with_context(|| format!("cannot read config {}", path.display()))?;
-    let parsed: WebOnly = parse_toml(&raw, path)?;
+    let parsed: ListenOnly = parse_toml(&raw, path)?;
     Ok(parsed
-        .web_listen
+        .listen
         .as_deref()
         .map(url_from_listen)
         .unwrap_or_else(|| default_url.to_string()))
@@ -298,7 +297,7 @@ struct NodeMeta {
     node_id: String,
     name: String,
     version: String,
-    usbip_listen: String,
+    listen: String,
     #[serde(default)]
     advertise: Option<String>,
 }
@@ -367,7 +366,6 @@ enum Event {
     Client(Result<ClientSnapshot, String>),
     Action(Result<String, String>),
     Service(Result<String, String>),
-    Clipboard(Result<String, String>),
 }
 
 struct ActionRequest {
@@ -380,24 +378,10 @@ struct ActionRequest {
 
 enum ActionJob {
     Http(ActionRequest),
-    ApplyConfig {
-        path: PathBuf,
-    },
-    StartDaemon {
-        path: PathBuf,
-    },
-    StopDaemon {
-        path: PathBuf,
-    },
+    ApplyConfig { path: PathBuf },
+    StartDaemon { path: PathBuf },
+    StopDaemon { path: PathBuf },
     ServiceStatus,
-    GenerateToken {
-        path: PathBuf,
-        config_path: PathBuf,
-        min_len: usize,
-    },
-    CopyToken {
-        auth: AuthConfig,
-    },
 }
 
 const DAEMON_SERVICE: &str = "usbflow-peer.service";
@@ -426,11 +410,9 @@ enum ClientPanel {
 enum ConfigField {
     PeerId,
     Name,
-    UsbipListen,
+    Listen,
     Advertise,
-    ControlListen,
     Peers,
-    WebListen,
     StateDir,
     AutoApprove,
     AutoAttach,
@@ -442,20 +424,14 @@ enum ConfigField {
     Modprobe,
     AutoAuthorize,
     LogLevel,
-    AuthRequired,
-    AuthToken,
-    AuthTokenFile,
-    AuthMinLen,
 }
 
-const CONFIG_FIELDS: [ConfigField; 22] = [
+const CONFIG_FIELDS: [ConfigField; 16] = [
     ConfigField::PeerId,
     ConfigField::Name,
-    ConfigField::UsbipListen,
+    ConfigField::Listen,
     ConfigField::Advertise,
-    ConfigField::ControlListen,
     ConfigField::Peers,
-    ConfigField::WebListen,
     ConfigField::StateDir,
     ConfigField::AutoApprove,
     ConfigField::AutoAttach,
@@ -467,10 +443,6 @@ const CONFIG_FIELDS: [ConfigField; 22] = [
     ConfigField::Modprobe,
     ConfigField::AutoAuthorize,
     ConfigField::LogLevel,
-    ConfigField::AuthRequired,
-    ConfigField::AuthToken,
-    ConfigField::AuthTokenFile,
-    ConfigField::AuthMinLen,
 ];
 
 impl ConfigField {
@@ -478,11 +450,9 @@ impl ConfigField {
         match self {
             Self::PeerId => "Peer ID",
             Self::Name => "Nama",
-            Self::UsbipListen => "USB/IP listen",
+            Self::Listen => "Listen (satu port)",
             Self::Advertise => "Advertise",
-            Self::ControlListen => "Control listen",
             Self::Peers => "Peer tujuan",
-            Self::WebListen => "Web listen",
             Self::StateDir => "State dir",
             Self::AutoApprove => "Auto-approve",
             Self::AutoAttach => "Auto-attach",
@@ -494,32 +464,18 @@ impl ConfigField {
             Self::Modprobe => "Modprobe",
             Self::AutoAuthorize => "Auto-authorize (USBGuard)",
             Self::LogLevel => "Log level",
-            Self::AuthRequired => "Auth wajib",
-            Self::AuthToken => "Auth token",
-            Self::AuthTokenFile => "Auth token file",
-            Self::AuthMinLen => "Token min len",
         }
     }
 
     fn is_bool(self) -> bool {
         matches!(
             self,
-            Self::AutoApprove
-                | Self::AutoAttach
-                | Self::Modprobe
-                | Self::AutoAuthorize
-                | Self::AuthRequired
+            Self::AutoApprove | Self::AutoAttach | Self::Modprobe | Self::AutoAuthorize
         )
-    }
-
-    fn is_secret(self) -> bool {
-        matches!(self, Self::AuthToken)
     }
 
     fn prompt(self) -> String {
         let suffix = match self {
-            Self::AuthToken => " (kosongkan untuk menghapus)",
-            Self::AuthTokenFile => " (kosongkan untuk memakai token inline)",
             Self::Peers => " (pisahkan dengan koma/spasi)",
             Self::Advertise => " (kosong = otomatis dari IP koneksi)",
             Self::LogLevel => " (error|warn|info|debug|trace, kosong = info)",
@@ -532,13 +488,12 @@ impl ConfigField {
         match self {
             Self::PeerId => cfg.peer_id.clone().unwrap_or_else(|| cfg.peer_id()),
             Self::Name => cfg.name.clone().unwrap_or_else(|| cfg.name()),
-            Self::UsbipListen => cfg.usbip_listen.clone(),
+            Self::Listen => cfg.listen.clone(),
             Self::Advertise => cfg
                 .advertise
                 .clone()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| "(otomatis)".into()),
-            Self::ControlListen => cfg.control_listen.clone(),
             Self::Peers => {
                 if cfg.peers.is_empty() {
                     "(tidak ada)".into()
@@ -546,7 +501,6 @@ impl ConfigField {
                     cfg.peers.join(", ")
                 }
             }
-            Self::WebListen => cfg.web_listen.clone(),
             Self::StateDir => cfg.state_dir.display().to_string(),
             Self::AutoApprove => on_off(cfg.auto_approve),
             Self::AutoAttach => on_off(cfg.auto_attach),
@@ -562,21 +516,6 @@ impl ConfigField {
                 .clone()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| "info (default)".into()),
-            Self::AuthRequired => on_off(cfg.auth.required),
-            Self::AuthToken => {
-                if cfg.auth.token.is_some() {
-                    "••••••••".into()
-                } else {
-                    "(tidak diset)".into()
-                }
-            }
-            Self::AuthTokenFile => cfg
-                .auth
-                .token_file
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "(tidak diset)".into()),
-            Self::AuthMinLen => cfg.auth.min_token_len.to_string(),
         }
     }
 
@@ -584,11 +523,9 @@ impl ConfigField {
         match self {
             Self::PeerId => cfg.peer_id.clone().unwrap_or_else(|| cfg.peer_id()),
             Self::Name => cfg.name.clone().unwrap_or_else(|| cfg.name()),
-            Self::UsbipListen => cfg.usbip_listen.clone(),
+            Self::Listen => cfg.listen.clone(),
             Self::Advertise => cfg.advertise.clone().unwrap_or_default(),
-            Self::ControlListen => cfg.control_listen.clone(),
             Self::Peers => cfg.peers.join(", "),
-            Self::WebListen => cfg.web_listen.clone(),
             Self::StateDir => cfg.state_dir.display().to_string(),
             Self::OfflineGrace => cfg.offline_grace_secs.to_string(),
             Self::RetryMs => cfg.retry_ms.to_string(),
@@ -596,19 +533,9 @@ impl ConfigField {
             Self::MaxSessions => cfg.max_sessions.to_string(),
             Self::SessionPoll => cfg.session_poll_secs.to_string(),
             Self::LogLevel => cfg.log_level.clone().unwrap_or_default(),
-            Self::AuthToken => cfg.auth.token.clone().unwrap_or_default(),
-            Self::AuthTokenFile => cfg
-                .auth
-                .token_file
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default(),
-            Self::AuthMinLen => cfg.auth.min_token_len.to_string(),
-            Self::AutoApprove
-            | Self::AutoAttach
-            | Self::Modprobe
-            | Self::AutoAuthorize
-            | Self::AuthRequired => String::new(),
+            Self::AutoApprove | Self::AutoAttach | Self::Modprobe | Self::AutoAuthorize => {
+                String::new()
+            }
         }
     }
 
@@ -628,10 +555,6 @@ impl ConfigField {
             }
             Self::AutoAuthorize => {
                 cfg.auto_authorize = !cfg.auto_authorize;
-                true
-            }
-            Self::AuthRequired => {
-                cfg.auth.required = !cfg.auth.required;
                 true
             }
             _ => false,
@@ -659,7 +582,7 @@ impl ConfigField {
                 cfg.name = non_empty(value);
                 Ok(())
             }
-            Self::UsbipListen => set_socket_addr(&mut cfg.usbip_listen, value, "USB/IP listen"),
+            Self::Listen => set_socket_addr(&mut cfg.listen, value, "Listen"),
             Self::Advertise => {
                 if value.is_empty() {
                     cfg.advertise = None;
@@ -670,9 +593,6 @@ impl ConfigField {
                     cfg.advertise = Some(value.to_string());
                     Ok(())
                 }
-            }
-            Self::ControlListen => {
-                set_socket_addr(&mut cfg.control_listen, value, "Control listen")
             }
             Self::Peers => {
                 let mut peers = Vec::new();
@@ -690,7 +610,6 @@ impl ConfigField {
                 cfg.peers = peers;
                 Ok(())
             }
-            Self::WebListen => set_socket_addr(&mut cfg.web_listen, value, "Web listen"),
             Self::StateDir => {
                 if value.is_empty() {
                     return Err("State dir tidak boleh kosong".into());
@@ -733,46 +652,9 @@ impl ConfigField {
                 cfg.log_level = Some(level);
                 Ok(())
             }
-            Self::AuthToken => {
-                if value.is_empty() {
-                    cfg.auth.token = None;
-                } else {
-                    let min = DEFAULT_MIN_TOKEN_LEN.max(cfg.auth.min_token_len);
-                    if value.len() < min {
-                        return Err(format!(
-                            "Auth token terlalu pendek ({} < {min} byte); gunakan `openssl rand -hex 32`",
-                            value.len()
-                        ));
-                    }
-                    cfg.auth.token = Some(value.to_string());
-                    cfg.auth.token_file = None;
-                }
-                Ok(())
+            Self::AutoApprove | Self::AutoAttach | Self::Modprobe | Self::AutoAuthorize => {
+                Err("gunakan Space/Enter untuk mengubah pilihan on/off".into())
             }
-            Self::AuthTokenFile => {
-                if value.is_empty() {
-                    cfg.auth.token_file = None;
-                } else {
-                    cfg.auth.token_file = Some(PathBuf::from(value));
-                    cfg.auth.token = None;
-                }
-                Ok(())
-            }
-            Self::AuthMinLen => {
-                let min = parse_usize(value, "Token min len", true)?;
-                if min < DEFAULT_MIN_TOKEN_LEN {
-                    return Err(format!(
-                        "Token min len harus minimal {DEFAULT_MIN_TOKEN_LEN}"
-                    ));
-                }
-                cfg.auth.min_token_len = min;
-                Ok(())
-            }
-            Self::AutoApprove
-            | Self::AutoAttach
-            | Self::Modprobe
-            | Self::AutoAuthorize
-            | Self::AuthRequired => Err("gunakan Space/Enter untuk mengubah pilihan on/off".into()),
         }
     }
 }
@@ -796,7 +678,7 @@ fn non_empty(value: &str) -> Option<String> {
 fn set_socket_addr(slot: &mut String, value: &str, label: &str) -> Result<(), String> {
     value
         .parse::<SocketAddr>()
-        .map_err(|_| format!("{label} harus berupa IP:port, mis. 10.8.0.1:3241"))?;
+        .map_err(|_| format!("{label} harus berupa IP:port, mis. 10.8.0.1:3240"))?;
     *slot = value.to_string();
     Ok(())
 }
@@ -913,7 +795,6 @@ enum InputTarget {
 struct InputState {
     prompt: String,
     value: String,
-    secret: bool,
     target: InputTarget,
 }
 
@@ -940,7 +821,6 @@ struct App {
     help: bool,
     flash: Option<Flash>,
     service_status: Option<String>,
-    confirm_token_overwrite: Option<PathBuf>,
 }
 
 impl App {
@@ -971,7 +851,6 @@ impl App {
             help: false,
             flash: None,
             service_status: None,
-            confirm_token_overwrite: None,
         }
     }
 
@@ -995,16 +874,6 @@ impl App {
             Event::Service(Err(_)) => {
                 self.service_status = Some("daemon: tidak diketahui".into());
             }
-            Event::Clipboard(Ok(token)) => match write_clipboard(&token) {
-                Ok(()) => self.set_flash(
-                    "token disalin ke clipboard terminal (OSC 52); tempel di peer lain",
-                    false,
-                ),
-                Err(err) => {
-                    self.set_flash(format!("gagal menyalin token ke clipboard: {err}"), true)
-                }
-            },
-            Event::Clipboard(Err(message)) => self.set_flash(message, true),
         }
     }
 
@@ -1055,15 +924,6 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Char('c') && ctrl {
             return true;
-        }
-        let keep_overwrite_confirmation = self.screen == Screen::Settings
-            && self.input.is_none()
-            && !self.help
-            && !ctrl
-            && !key.modifiers.contains(KeyModifiers::ALT)
-            && key.code == KeyCode::Char('g');
-        if !keep_overwrite_confirmation {
-            self.confirm_token_overwrite = None;
         }
 
         if self.help {
@@ -1255,77 +1115,11 @@ impl App {
         }
     }
 
-    fn generate_token_file(&mut self, action_tx: &Sender<ActionJob>) {
-        if self.editor.draft.auth.token.is_some() && self.editor.draft.auth.token_file.is_some() {
-            self.set_flash(
-                "isi hanya salah satu Auth token atau Auth token file sebelum generate",
-                true,
-            );
-            return;
-        }
-        let Some(path) = self.editor.draft.auth.token_file.clone() else {
-            let message = if self.editor.draft.auth.token.is_some() {
-                "sedang memakai Auth token inline; kosongkan field itu lalu isi Auth token file"
-            } else {
-                "isi Auth token file dulu (mis. /etc/usbflow/token) lalu tekan g"
-            };
-            self.set_flash(message, true);
-            return;
-        };
-        let config_path = self.editor.path.clone();
-        let exists = match validate_token_file_target(&path, &config_path) {
-            Ok(exists) => exists,
-            Err(err) => {
-                self.set_flash(err, true);
-                return;
-            }
-        };
-        if exists && self.confirm_token_overwrite.as_deref() != Some(path.as_path()) {
-            self.confirm_token_overwrite = Some(path.clone());
-            self.set_flash(
-                format!(
-                    "token file {} sudah ada; tekan g sekali lagi untuk menimpa dengan token baru",
-                    path.display()
-                ),
-                true,
-            );
-            return;
-        }
-        self.confirm_token_overwrite = None;
-        let min_len = self.editor.draft.auth.min_token_len;
-        if action_tx
-            .send(ActionJob::GenerateToken {
-                path,
-                config_path,
-                min_len,
-            })
-            .is_err()
-        {
-            self.set_flash("worker aksi berhenti; token tidak dibuat", true);
-        }
-    }
-
-    fn copy_token(&mut self, action_tx: &Sender<ActionJob>) {
-        let auth = self.editor.draft.auth.clone();
-        if auth.token.is_none() && auth.token_file.is_none() {
-            self.set_flash(
-                "belum ada token; isi Auth token atau generate token file dulu",
-                true,
-            );
-            return;
-        }
-        if action_tx.send(ActionJob::CopyToken { auth }).is_err() {
-            self.set_flash("worker aksi berhenti; token tidak disalin", true);
-        }
-    }
-
     fn handle_settings_key(&mut self, code: KeyCode, action_tx: &Sender<ActionJob>) {
         let len = CONFIG_FIELDS.len();
         match code {
             KeyCode::Char('p') => self.start_daemon(action_tx),
             KeyCode::Char('x') => self.stop_daemon(action_tx),
-            KeyCode::Char('g') => self.generate_token_file(action_tx),
-            KeyCode::Char('c') => self.copy_token(action_tx),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.editor.selection = move_selection(self.editor.selection, len, -1);
             }
@@ -1350,7 +1144,6 @@ impl App {
                     self.input = Some(InputState {
                         prompt: field.prompt(),
                         value: field.edit_value(&self.editor.draft),
-                        secret: field.is_secret(),
                         target: InputTarget::Config(field),
                     });
                 }
@@ -1416,9 +1209,8 @@ impl App {
                     KeyCode::End => self.node_client_sel = len.saturating_sub(1),
                     KeyCode::Char('a') => {
                         self.input = Some(InputState {
-                            prompt: "Endpoint peer tujuan (host:port), mis. 10.8.0.2:3241".into(),
+                            prompt: "Endpoint peer tujuan (host:port), mis. 10.8.0.2:3240".into(),
                             value: String::new(),
-                            secret: false,
                             target: InputTarget::AddPeer,
                         });
                     }
@@ -1648,14 +1440,6 @@ fn spawn_action_worker(rx: Receiver<ActionJob>, tx: Sender<Event>) -> Result<()>
                     ActionJob::StartDaemon { path } => Event::Action(start_service_daemon(&path)),
                     ActionJob::StopDaemon { path } => Event::Action(stop_service_daemon(&path)),
                     ActionJob::ServiceStatus => Event::Service(service_status()),
-                    ActionJob::GenerateToken {
-                        path,
-                        config_path,
-                        min_len,
-                    } => Event::Action(generate_token_file(&path, &config_path, min_len)),
-                    ActionJob::CopyToken { auth } => {
-                        Event::Clipboard(read_token_for_clipboard(&auth))
-                    }
                 };
                 if tx.send(event).is_err() {
                     break;
@@ -1746,8 +1530,8 @@ fn apply_saved_config(path: &Path) -> Result<String, String> {
             "config kustom disimpan; jalankan daemon dengan --config untuk config ini".to_string(),
         );
     }
-    // Validate fully (including token/token_file) before touching a running
-    // daemon, so a half-written config cannot take down a healthy service.
+    // Validate fully before touching a running daemon, so a half-written
+    // config cannot take down a healthy service.
     PeerConfig::load(path).map_err(|err| {
         format!(
             "config disimpan, tetapi daemon belum dijalankan karena config belum valid: {err:#}"
@@ -1802,109 +1586,6 @@ fn service_status() -> Result<String, String> {
         return Ok("daemon: belum terpasang".into());
     }
     Ok(format!("daemon: {active} ({enabled})"))
-}
-
-fn generate_random_token(min_len: usize) -> Result<String, String> {
-    let min_len = min_len.max(DEFAULT_MIN_TOKEN_LEN);
-    if min_len > crate::auth::MAX_TOKEN_LEN {
-        return Err(format!(
-            "Token min len {min_len} melebihi batas {} byte",
-            crate::auth::MAX_TOKEN_LEN
-        ));
-    }
-    let bytes_len = min_len.div_ceil(2).max(32);
-    let mut bytes = vec![0u8; bytes_len];
-    let mut file = fs::File::open("/dev/urandom")
-        .map_err(|err| format!("tidak dapat membuka /dev/urandom: {err}"))?;
-    file.read_exact(&mut bytes)
-        .map_err(|err| format!("tidak dapat membaca /dev/urandom: {err}"))?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-fn paths_alias(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-    match (fs::canonicalize(left), fs::canonicalize(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
-}
-
-fn validate_token_file_target(path: &Path, config_path: &Path) -> Result<bool, String> {
-    if path.as_os_str().is_empty() {
-        return Err("path Auth token file kosong".into());
-    }
-    if paths_alias(path, config_path) {
-        return Err(format!(
-            "Auth token file tidak boleh sama dengan file config {}",
-            config_path.display()
-        ));
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => Ok(true),
-        Ok(_) => Err(format!(
-            "token file {} bukan file biasa; pilih path file lain",
-            path.display()
-        )),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(format!(
-            "tidak dapat memeriksa token file {}: {err}",
-            path.display()
-        )),
-    }
-}
-
-fn generate_token_file(path: &Path, config_path: &Path, min_len: usize) -> Result<String, String> {
-    validate_token_file_target(path, config_path)?;
-    let token = generate_random_token(min_len)?;
-    let body = format!("{token}\n");
-    system::write_file_atomic(path, body.as_bytes(), 0o600)
-        .map_err(|err| format!("gagal menulis token file {}: {err:#}", path.display()))?;
-    Ok(format!(
-        "token baru ditulis ke {} (mode 0600); tekan c untuk menyalin, lalu s untuk simpan config & jalankan",
-        path.display()
-    ))
-}
-
-fn read_token_for_clipboard(auth: &AuthConfig) -> Result<String, String> {
-    let token = auth
-        .resolved_token()
-        .map_err(|err| format!("gagal membaca token: {err:#}"))?;
-    token.ok_or_else(|| "belum ada token; isi Auth token atau generate token file dulu".into())
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn osc52_sequence(token: &str) -> Vec<u8> {
-    format!("\x1b]52;c;{}\x07", base64_encode(token.as_bytes())).into_bytes()
-}
-
-fn write_clipboard(token: &str) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    out.write_all(&osc52_sequence(token))?;
-    out.flush()
 }
 
 struct TerminalGuard;
@@ -2255,7 +1936,7 @@ fn render_node_screen(frame: &mut Frame, area: Rect, app: &App) {
             snapshot.node.name,
             snapshot.node.node_id,
             snapshot.node.version,
-            snapshot.node.usbip_listen,
+            snapshot.node.listen,
             advertise
         ),
         app.node.error.as_deref(),
@@ -2664,7 +2345,7 @@ fn render_settings_screen(frame: &mut Frame, area: Rect, app: &App) {
     render_footer(frame, chunks[3], app);
 }
 
-fn render_settings_actions(frame: &mut Frame, area: Rect, app: &App) {
+fn render_settings_actions(frame: &mut Frame, area: Rect, _app: &App) {
     let key_style = Style::default()
         .fg(Color::Black)
         .bg(Color::Cyan)
@@ -2679,20 +2360,6 @@ fn render_settings_actions(frame: &mut Frame, area: Rect, app: &App) {
         label(" start  "),
         key("[x]"),
         label(" stop  "),
-        key("[g]"),
-        label(" token file  "),
-        key("[c]"),
-        label(" salin token  "),
-        Span::styled(
-            if app.editor.draft.auth.token_file.is_some() {
-                "token: file"
-            } else if app.editor.draft.auth.token.is_some() {
-                "token: inline"
-            } else {
-                "token: belum diset"
-            },
-            muted(),
-        ),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }
@@ -2832,7 +2499,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from(""),
         section("Layar Atur"),
         Line::from("  ↑↓ pilih · Enter/Space ubah · s simpan & jalankan"),
-        Line::from("  p start/restart · x stop · g token file · c salin token"),
+        Line::from("  p start/restart · x stop"),
     ];
     frame.render_widget(Clear, rect);
     let block = Block::default()
@@ -2857,16 +2524,11 @@ fn render_input(frame: &mut Frame, area: Rect, input: &InputState) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
         .title(title);
-    let shown = if input.secret {
-        "•".repeat(input.value.chars().count())
-    } else {
-        input.value.clone()
-    };
     let lines = vec![
         Line::from(Span::styled(input.prompt.as_str(), muted())),
         Line::from(vec![
             Span::styled("> ", Style::default().fg(Color::Cyan)),
-            Span::raw(shown),
+            Span::raw(input.value.clone()),
             Span::styled("█", Style::default().fg(Color::Cyan)),
         ]),
     ];
@@ -2932,10 +2594,10 @@ mod tests {
     }
 
     #[test]
-    fn reads_web_listen_from_config_without_token() {
+    fn reads_listen_from_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node.toml");
-        fs::write(&path, "web_listen = \"0.0.0.0:9123\"\nauth = {}\n").unwrap();
+        fs::write(&path, "listen = \"0.0.0.0:9123\"\n").unwrap();
         assert_eq!(
             web_url_from_config(&path, "http://fallback").unwrap(),
             "http://127.0.0.1:9123"
@@ -2954,7 +2616,7 @@ mod tests {
                     "node_id": "rumah",
                     "name": "Laptop Rumah",
                     "version": "0.1.0",
-                    "usbip_listen": "10.8.0.1:3240",
+                    "listen": "10.8.0.1:3240",
                     "advertise": null
                 },
                 "ports": [{
@@ -3053,8 +2715,6 @@ mod tests {
         let app = App::new(send, receive, editor);
         assert!(matches!(app.screen, Screen::Settings));
 
-        let token_path = dir.path().join("token");
-        fs::write(&token_path, "0123456789abcdef0123456789abcdef\n").unwrap();
         let mut editor = ConfigEditor::load(path.clone());
         ConfigField::PeerId
             .apply(&mut editor.draft, "rumah")
@@ -3062,20 +2722,14 @@ mod tests {
         ConfigField::Name
             .apply(&mut editor.draft, "Laptop Rumah")
             .unwrap();
-        ConfigField::UsbipListen
+        ConfigField::Listen
             .apply(&mut editor.draft, "10.8.0.1:3240")
             .unwrap();
         ConfigField::Advertise
             .apply(&mut editor.draft, "10.8.0.1:3240")
             .unwrap();
-        ConfigField::ControlListen
-            .apply(&mut editor.draft, "10.8.0.1:3241")
-            .unwrap();
         ConfigField::Peers
-            .apply(&mut editor.draft, "10.8.0.2:3241, 10.8.0.3:3241")
-            .unwrap();
-        ConfigField::WebListen
-            .apply(&mut editor.draft, "127.0.0.1:8080")
+            .apply(&mut editor.draft, "10.8.0.2:3240, 10.8.0.3:3240")
             .unwrap();
         ConfigField::StateDir
             .apply(
@@ -3105,14 +2759,6 @@ mod tests {
         ConfigField::LogLevel
             .apply(&mut editor.draft, "debug")
             .unwrap();
-        ConfigField::AuthTokenFile
-            .apply(&mut editor.draft, &token_path.display().to_string())
-            .unwrap();
-        ConfigField::AuthMinLen
-            .apply(&mut editor.draft, "24")
-            .unwrap();
-        assert!(ConfigField::AuthRequired.toggle(&mut editor.draft));
-        assert!(ConfigField::AuthRequired.toggle(&mut editor.draft));
         editor.dirty = true;
         editor.save().unwrap();
         assert!(editor.exists);
@@ -3122,11 +2768,9 @@ mod tests {
         let loaded = PeerConfig::load(&path).unwrap();
         assert_eq!(loaded.peer_id(), "rumah");
         assert_eq!(loaded.name(), "Laptop Rumah");
-        assert_eq!(loaded.usbip_listen, "10.8.0.1:3240");
+        assert_eq!(loaded.listen, "10.8.0.1:3240");
         assert_eq!(loaded.advertise.as_deref(), Some("10.8.0.1:3240"));
-        assert_eq!(loaded.control_listen, "10.8.0.1:3241");
-        assert_eq!(loaded.peers, ["10.8.0.2:3241", "10.8.0.3:3241"]);
-        assert_eq!(loaded.web_listen, "127.0.0.1:8080");
+        assert_eq!(loaded.peers, ["10.8.0.2:3240", "10.8.0.3:3240"]);
         assert_eq!(loaded.state_dir, dir.path().join("state"));
         assert!(!loaded.auto_approve);
         assert!(!loaded.auto_attach);
@@ -3138,11 +2782,6 @@ mod tests {
         assert!(!loaded.modprobe);
         assert!(!loaded.auto_authorize);
         assert_eq!(loaded.log_level.as_deref(), Some("debug"));
-        assert_eq!(
-            loaded.auth.token_file.as_deref(),
-            Some(token_path.as_path())
-        );
-        assert_eq!(loaded.auth.min_token_len, 24);
     }
 
     #[test]
@@ -3174,145 +2813,17 @@ mod tests {
     }
 
     #[test]
-    fn config_fields_reject_invalid_values_and_handle_secrets() {
+    fn config_fields_reject_invalid_values() {
         let mut cfg = PeerConfig::default();
-        assert!(ConfigField::UsbipListen
+        assert!(ConfigField::Listen
             .apply(&mut cfg, "not-an-address")
             .is_err());
         assert!(ConfigField::Peers
-            .apply(&mut cfg, "10.8.0.1:3241, bad:port")
+            .apply(&mut cfg, "10.8.0.1:3240, bad:port")
             .is_err());
         assert!(ConfigField::RetryMs.apply(&mut cfg, "0").is_err());
         assert!(ConfigField::LogLevel.apply(&mut cfg, "verbose").is_err());
-        assert!(
-            ConfigField::AuthToken.apply(&mut cfg, "too-short").is_err()
-                || cfg.validate_structure().is_err()
-        );
-        assert!(ConfigField::AuthMinLen.apply(&mut cfg, "8").is_err());
-
-        ConfigField::AuthTokenFile
-            .apply(&mut cfg, "/etc/usbflow/token")
-            .unwrap();
-        assert!(cfg.auth.token_file.is_some());
-        ConfigField::AuthToken
-            .apply(&mut cfg, "0123456789abcdef0123456789abcdef")
-            .unwrap();
-        assert!(cfg.auth.token_file.is_none());
-        assert!(cfg.auth.token.is_some());
-        assert_eq!(ConfigField::AuthToken.display(&cfg), "••••••••");
-        ConfigField::AuthTokenFile
-            .apply(&mut cfg, "/etc/usbflow/token")
-            .unwrap();
-        assert!(cfg.auth.token.is_none());
-        assert!(cfg.auth.token_file.is_some());
-    }
-
-    #[test]
-    fn base64_and_osc52_clipboard_sequence() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(
-            base64_encode(b"0123456789abcdef"),
-            "MDEyMzQ1Njc4OWFiY2RlZg=="
-        );
-        assert_eq!(
-            osc52_sequence("0123456789abcdef"),
-            b"\x1b]52;c;MDEyMzQ1Njc4OWFiY2RlZg==\x07"
-        );
-    }
-
-    #[test]
-    fn generates_random_hex_tokens_with_requested_length() {
-        let token = generate_random_token(DEFAULT_MIN_TOKEN_LEN).unwrap();
-        assert_eq!(token.len(), 64);
-        assert!(token
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-        let longer = generate_random_token(100).unwrap();
-        assert!(longer.len() >= 100);
-        assert_eq!(longer.len() % 2, 0);
-        assert_ne!(token, generate_random_token(DEFAULT_MIN_TOKEN_LEN).unwrap());
-        assert!(generate_random_token(crate::auth::MAX_TOKEN_LEN + 1).is_err());
-    }
-
-    #[test]
-    fn generates_token_file_atomically_with_owner_only_mode() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("token");
-        let config_path = dir.path().join("peer.toml");
-        let message = generate_token_file(&path, &config_path, 24).unwrap();
-        assert!(message.contains("mode 0600"));
-        let metadata = fs::metadata(&path).unwrap();
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-        let raw = fs::read_to_string(&path).unwrap();
-        assert!(raw.ends_with('\n'));
-        assert!(raw.trim().len() >= 64);
-
-        let auth = AuthConfig {
-            required: true,
-            token_file: Some(path.clone()),
-            ..AuthConfig::default()
-        };
-        let resolved = auth.resolved_token().unwrap().unwrap();
-        assert_eq!(resolved, raw.trim());
-        // Replacing an existing file works without changing its permissions.
-        generate_token_file(&path, &config_path, 24).unwrap();
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_ne!(fs::read_to_string(&path).unwrap(), raw);
-
-        assert!(generate_token_file(&path, &path, 24).is_err());
-        let directory = dir.path().join("dir-target");
-        fs::create_dir(&directory).unwrap();
-        let err = generate_token_file(&directory, &config_path, 24).unwrap_err();
-        assert!(err.contains("bukan file biasa"));
-        assert!(directory.is_dir());
-    }
-
-    #[test]
-    fn token_generate_key_requires_overwrite_confirmation() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("peer.toml");
-        let editor = ConfigEditor::load(path);
-        let send = HttpEndpoint::parse("http://127.0.0.1:8080/send").unwrap();
-        let receive = HttpEndpoint::parse("http://127.0.0.1:8080/receive").unwrap();
-        let mut app = App::new(send, receive, editor);
-        assert!(matches!(app.screen, Screen::Settings));
-        let token_path = dir.path().join("token");
-        fs::write(&token_path, "0123456789abcdef0123456789abcdef\n").unwrap();
-        app.editor.draft.auth.token_file = Some(token_path.clone());
-        app.editor.draft.auth.token = None;
-
-        let (tx, rx) = mpsc::channel();
-        let force = AtomicBool::new(false);
-        let key = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE);
-        assert!(!app.handle_key(key, &tx, &force, &force));
-        assert_eq!(
-            app.confirm_token_overwrite.as_deref(),
-            Some(token_path.as_path())
-        );
-        assert!(rx.try_recv().is_err());
-
-        assert!(!app.handle_key(key, &tx, &force, &force));
-        assert!(app.confirm_token_overwrite.is_none());
-        match rx.try_recv().unwrap() {
-            ActionJob::GenerateToken {
-                path,
-                config_path,
-                min_len,
-            } => {
-                assert_eq!(path, token_path);
-                assert_eq!(config_path, app.editor.path);
-                assert_eq!(min_len, app.editor.draft.auth.min_token_len);
-            }
-            _ => panic!("expected GenerateToken job"),
-        }
+        assert!(ConfigField::MaxSessions.apply(&mut cfg, "0").is_err());
     }
 
     #[test]
@@ -3327,7 +2838,7 @@ mod tests {
                             "node_id": "test",
                             "name": "Test",
                             "version": "0.1.0",
-                            "usbip_listen": "127.0.0.1:3240",
+                            "listen": "127.0.0.1:3240",
                             "advertise": null
                         },
                         "ports": [],

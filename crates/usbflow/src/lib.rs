@@ -1,11 +1,10 @@
 //! usbflow — realtime USB forwarding between Linux machines.
 //!
 //! The control plane is implemented in Rust (USB/IP v1.1.1 handshake, ACL,
-//! authentication, device lifecycle); the data plane is the in-kernel
+//! device lifecycle); the data plane is the in-kernel
 //! `usbip-host` + `vhci-hcd` pair, which is what makes the remote device look
 //! like a native USB device to every application.
 
-pub mod auth;
 pub mod client;
 pub mod client_config;
 pub mod client_daemon;

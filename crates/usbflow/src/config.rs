@@ -1,4 +1,4 @@
-//! Shared authentication and legacy server configuration types.
+//! Shared USB/IP server configuration and TOML parsing helpers.
 
 use std::fmt;
 use std::fs;
@@ -6,16 +6,15 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::patterns::Acl;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/usbflow/usbflowd.toml";
 pub const DEFAULT_PORT: u16 = 3240;
-pub const DEFAULT_MIN_TOKEN_LEN: usize = 16;
 
-/// Parse TOML without echoing the offending source line (which could contain
-/// `auth.token`) into logs or API errors.
+/// Parse TOML without echoing the offending source line into logs or API
+/// errors.
 pub fn parse_toml<T: serde::de::DeserializeOwned>(raw: &str, path: &Path) -> Result<T> {
     toml::from_str(raw).map_err(|err| {
         let location = err
@@ -37,25 +36,6 @@ pub fn parse_toml<T: serde::de::DeserializeOwned>(raw: &str, path: &Path) -> Res
             err.message()
         )
     })
-}
-
-/// Reject tokens that cannot be represented safely in the line-based auth
-/// preamble. Leading/trailing whitespace is stripped by the caller.
-pub fn validate_token_chars(token: &str) -> Result<()> {
-    if token.len() > crate::auth::MAX_TOKEN_LEN {
-        bail!(
-            "auth token is too long ({} > {} bytes)",
-            token.len(),
-            crate::auth::MAX_TOKEN_LEN
-        );
-    }
-    if token
-        .chars()
-        .any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        bail!("auth token must not contain whitespace or control characters");
-    }
-    Ok(())
 }
 
 #[derive(Clone, Deserialize)]
@@ -119,50 +99,6 @@ pub struct Config {
     /// Optional logging level (`error`, `warn`, `info`, `debug`, `trace`).
     #[serde(default)]
     pub log_level: Option<String>,
-
-    #[serde(default)]
-    pub auth: AuthConfig,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthConfig {
-    /// Require clients to authenticate before speaking USB/IP.
-    #[serde(default)]
-    pub required: bool,
-
-    /// Shared secret. Use a long random value, e.g. `openssl rand -hex 32`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-
-    /// Read the shared secret from this file instead of `token`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_file: Option<PathBuf>,
-
-    #[serde(default = "default_min_token")]
-    pub min_token_len: usize,
-}
-
-impl Default for AuthConfig {
-    fn default() -> Self {
-        Self {
-            required: false,
-            token: None,
-            token_file: None,
-            min_token_len: DEFAULT_MIN_TOKEN_LEN,
-        }
-    }
-}
-
-impl fmt::Debug for AuthConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthConfig")
-            .field("required", &self.required)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
-            .field("token_file", &self.token_file)
-            .field("min_token_len", &self.min_token_len)
-            .finish()
-    }
 }
 
 impl fmt::Debug for Config {
@@ -181,7 +117,6 @@ impl fmt::Debug for Config {
             .field("session_poll_secs", &self.session_poll_secs)
             .field("state_file", &self.state_file)
             .field("log_level", &self.log_level)
-            .field("auth", &self.auth)
             .finish()
     }
 }
@@ -202,7 +137,6 @@ impl Default for Config {
             session_poll_secs: default_poll(),
             state_file: default_state_file(),
             log_level: None,
-            auth: AuthConfig::default(),
         }
     }
 }
@@ -235,24 +169,6 @@ impl Config {
         if self.session_poll_secs == 0 {
             bail!("`session_poll_secs` must be greater than zero");
         }
-        if self.auth.min_token_len < DEFAULT_MIN_TOKEN_LEN {
-            bail!("auth.min_token_len must be at least {DEFAULT_MIN_TOKEN_LEN}");
-        }
-
-        let token = self.auth.resolved_token()?;
-        if self.auth.required && token.is_none() {
-            bail!("`auth.required = true` but no token/token_file is configured");
-        }
-        if let Some(token) = token {
-            let min = DEFAULT_MIN_TOKEN_LEN.max(self.auth.min_token_len);
-            if token.len() < min {
-                bail!(
-                    "auth token is too short ({} < {} bytes); use `openssl rand -hex 32`",
-                    token.len(),
-                    min
-                );
-            }
-        }
         Ok(())
     }
 
@@ -275,38 +191,6 @@ impl Config {
     pub fn log_level(&self) -> &str {
         self.log_level.as_deref().unwrap_or("info")
     }
-
-    pub fn auth_token(&self) -> Result<Option<String>> {
-        self.auth.resolved_token()
-    }
-}
-
-impl AuthConfig {
-    /// Resolve `token`/`token_file` into one secret.
-    pub fn resolved_token(&self) -> Result<Option<String>> {
-        match (&self.token, &self.token_file) {
-            (Some(_), Some(_)) => bail!("set only one of `auth.token` and `auth.token_file`"),
-            (Some(token), None) => {
-                let token = token.trim();
-                if token.is_empty() {
-                    bail!("`auth.token` is empty");
-                }
-                validate_token_chars(token)?;
-                Ok(Some(token.to_string()))
-            }
-            (None, Some(path)) => {
-                let token = fs::read_to_string(path)
-                    .with_context(|| format!("cannot read token file {}", path.display()))?;
-                let token = token.trim();
-                if token.is_empty() {
-                    bail!("token file {} is empty", path.display());
-                }
-                validate_token_chars(token)?;
-                Ok(Some(token.to_string()))
-            }
-            (None, None) => Ok(None),
-        }
-    }
 }
 
 fn default_listen() -> String {
@@ -323,9 +207,6 @@ fn default_max_sessions() -> usize {
 }
 fn default_poll() -> u64 {
     2
-}
-fn default_min_token() -> usize {
-    DEFAULT_MIN_TOKEN_LEN
 }
 fn default_state_file() -> Option<PathBuf> {
     Some(PathBuf::from("/run/usbflow/state.json"))
@@ -350,36 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn token_from_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("token");
-        fs::write(&path, "0123456789abcdef0123456789abcdef\n").unwrap();
-        let mut cfg = base();
-        cfg.auth.required = true;
-        cfg.auth.token_file = Some(path);
-        cfg.validate().unwrap();
-        assert_eq!(
-            cfg.auth_token().unwrap().as_deref(),
-            Some("0123456789abcdef0123456789abcdef")
-        );
-    }
-
-    #[test]
-    fn short_token_is_rejected() {
-        let mut cfg = base();
-        cfg.auth.required = true;
-        cfg.auth.token = Some("short".into());
-        assert!(cfg.validate().is_err());
-    }
-
-    #[test]
-    fn required_without_token_is_rejected() {
-        let mut cfg = base();
-        cfg.auth.required = true;
-        assert!(cfg.validate().is_err());
-    }
-
-    #[test]
     fn acl_matches_busid_and_vid_pid() {
         let mut cfg = base();
         cfg.allow = vec!["046d:*".into(), "2-1".into()];
@@ -389,35 +240,14 @@ mod tests {
     }
 
     #[test]
-    fn token_with_whitespace_or_weak_min_len_is_rejected() {
-        let mut cfg = base();
-        cfg.auth.required = true;
-        cfg.auth.token = Some("0123456789abcdef with space".into());
-        assert!(cfg.validate().is_err());
-
-        let mut cfg = base();
-        cfg.auth.required = true;
-        cfg.auth.min_token_len = 0;
-        cfg.auth.token = Some("0123456789abcdef".into());
-        assert!(cfg.validate().is_err());
-    }
-
-    #[test]
     fn toml_error_does_not_leak_source_line() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let raw = "auth = { token = \"0123456789abcdef0123456789abcdef\" } broken\n";
+        let raw = "listen = \"0123456789abcdef0123456789abcdef\" broken\n";
         fs::write(&path, raw).unwrap();
         let err = Config::load(&path).unwrap_err();
         let text = format!("{err:#}");
         assert!(!text.contains("0123456789abcdef0123456789abcdef"));
         assert!(text.contains("invalid TOML"));
-    }
-
-    #[test]
-    fn debug_hides_token() {
-        let mut cfg = base();
-        cfg.auth.token = Some("supersecret".into());
-        assert!(!format!("{cfg:?}").contains("supersecret"));
     }
 }

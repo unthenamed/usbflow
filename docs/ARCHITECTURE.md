@@ -7,7 +7,7 @@ Dokumen ini menjelaskan keputusan desain, alur protokol, dan batas keamanan.
 ```
 ┌────────────────────────────── Rust (userspace) ──────────────────────────────┐
 │  CLI / daemon                                                                │
-│  • enumerasi sysfs          • ACL + token                                    │
+│  • enumerasi sysfs          • router protokol port tunggal                   │
 │  • bind/unbind driver       • handshake USB/IP v1.1.1                        │
 │  • attach/detach vhci       • session monitor + state                        │
 └───────────────────────────────────┬──────────────────────────────────────────┘
@@ -25,17 +25,16 @@ Alasan tidak membuat semuanya di Rust:
 2. **Data plane kernel sudah benar dan cepat.** Ia menangani URB, isochronous, unlink, reset, error recovery, dan semua quirk USB. Menulis ulang di userspace berarti kehilangan kompatibilitas dan performa.
 3. **TLS tidak mungkin setelah handoff.** `usbip_sockfd`/`vhci attach` mengambil referensi ke socket TCP mentah. Setiap byte setelah handshake harus berupa PDU USB/IP. Karena itu enkripsi dilakukan di layer bawah (WireGuard).
 
-Ini juga arsitektur yang dipakai `usbipd`/`usbip` referensi; usbflow menggantikan control plane-nya dengan Rust dan menambahkan manajemen, ACL, auth, state, dan UX.
+Ini juga arsitektur yang dipakai `usbipd`/`usbip` referensi; usbflow menggantikan control plane-nya dengan Rust dan menambahkan manajemen, ACL, state, dashboard, dan UX. HTTP dashboard, kontrol peer, dan USB/IP berbagi satu listener TCP tanpa autentikasi bawaan; lindungi dengan WireGuard/firewall.
 
 ## 2. Alur handshake
 
 ```
 Peer receive side                                   Peer send side
       │                                                   │
-      │ TCP connect ─────────────────────────────────────►│
+      │ TCP connect ke port bersama ──────────────────────►│  peek byte pertama untuk routing
+      │                                                   │  HTTP / kontrol / USB/IP
       │                                                   │  cek max_sessions
-      │ [opsional] "USBFLOW/1 AUTH <token>\n" ───────────►│  constant-time compare
-      │ ◄──────────────────────────── "USBFLOW/1 OK\n"    │
       │                                                   │
       │ OP_REQ_DEVLIST (0x8005) ──────────────────────────►│  enumerasi sysfs + ACL
       │ ◄──────────── OP_REP_DEVLIST + ndev + devices      │
@@ -169,7 +168,7 @@ echo "$PORT" > /sys/devices/platform/vhci_hcd.0/detach
 main thread
   └─ accept loop (nonblocking, 100 ms poll, cek shutdown flag)
        └─ thread per koneksi
-            ├─ auth + handshake
+            ├─ handshake USB/IP (tanpa auth)
             ├─ devlist / import
             └─ import sukses → spawn session monitor
 
@@ -198,21 +197,16 @@ Shutdown (SIGINT/SIGTERM):
 
 Jika daemon crash setelah handoff, kernel tetap memegang socket dan sesi USB/IP bisa bertahan. Device tetap tercatat di state; saat daemon start lagi, state direkonsiliasi. Monitor sesi baru tidak otomatis dibuat untuk sesi lama — lepaskan lewat TUI/dashboard atau restart sesi USB/IP. (Roadmap: adopsi sesi lama.)
 
-## 7. Autentikasi
+## 7. Port tunggal tanpa autentikasi
 
-Preamble dilakukan **sebelum** PDU USB/IP:
+Untuk sementara autentikasi dihapus; keamanan bersandar pada LAN tepercaya atau WireGuard/Tailscale dan firewall. Satu listener TCP (`listen`, default `0.0.0.0:3240`) melayani semua layanan. Setiap koneksi masuk diklasifikasikan dari byte pertama dengan `TcpStream::peek` agar byte tersebut tidak dikonsumsi sebelum handler yang tepat mengambil alih:
 
-```
-C: USBFLOW/1 AUTH <token>\n
-S: USBFLOW/1 OK\n
-```
+- byte pertama `0x01` (high byte versi USB/IP `0x0111`) → USB/IP server, termasuk handoff socket ke kernel;
+- byte pertama `{` → kontrol peer newline-JSON;
+- huruf ASCII besar (method HTTP) → HTTP dashboard/API;
+- byte lain ditolak tanpa diproses.
 
-- Server membaca 8 byte pertama. Jika sama dengan `USBFLOW/`, ia membaca sisa baris (maks 1024 byte).
-- Jika bukan preamble, byte tersebut diperlakukan sebagai header USB/IP. Bila `auth.required = true`, server mengirim reply dengan status `ST_NA` lalu menutup koneksi.
-- Perbandingan token constant-time terhadap panjang maksimum.
-- Token tidak pernah dicetak di log; `Debug` untuk `AuthConfig` meredaksinya.
-
-Batas keamanan: token melindungi **handshake**, bukan **data**. Data USB tetap plaintext. Lihat README bagian Keamanan.
+Handler USB/IP membaca penuh header dari socket yang sama; karena hanya `peek` yang dipakai saat routing, kernel tetap menerima stream USB/IP utuh. Batas koneksi diterapkan di dispatcher, web, kontrol, dan server. Karena USB/IP dan HTTP tidak punya autentikasi bawaan dan data USB plaintext, jangan ekspos port ini ke jaringan publik. Lihat README bagian Keamanan.
 
 ## 8. ACL
 
@@ -279,13 +273,13 @@ Mode klasik (bagian 1–9) memilih **device** lewat busid saat import. Mode v2 m
 
 ### 10.0 Peer simetris
 
-`PeerDaemon` membungkus `NodeDaemon` dan `ClientDaemon` dengan HTTP listener dimatikan (`new_embedded`), lalu menyajikan satu dashboard di `web_listen`:
+`PeerDaemon` membungkus `NodeDaemon` dan `ClientDaemon` dengan listener internal dimatikan (`new_embedded`), lalu memiliki satu listener TCP di `listen` yang melayani HTTP, kontrol, dan USB/IP sekaligus. Dispatcher mengintip byte pertama (`peek`) lalu meneruskan stream ke handler web, kontrol, atau USB/IP:
 
 - `GET /api/state` mengembalikan `{peer, local, remote}`; `local` adalah snapshot sisi kirim, `remote` snapshot sisi terima.
 - `/send/api/...` diteruskan ke handler sisi kirim; `/receive/api/...` ke sisi terima. Prefiks hanya cocok pada batas path (`/send/api/state`, bukan `/sender/...`).
 - Path state dipisah: `local.json` untuk port terpilih + daftar peer tujuan (tanpa perlu mengubah `peer.toml` dari dashboard), `remote.json` untuk approval, toggle port, dan attachment vhci.
 - `peer_id` yang sama dengan identitas koneksi kontrol masuk ditolak, sehingga peer tidak pernah attach port-nya sendiri bila endpoint diri salah didaftarkan di `peers`.
-- Dua arah berbagi token yang sama. Untuk pertukaran dua arah, kedua peer saling mencantumkan endpoint kontrol satu sama lain; peer yang hanya menerima tidak perlu mengisi `peers`, dan peer yang hanya mengirim cukup tidak didaftarkan di peer lain.
+- Untuk pertukaran dua arah, kedua peer saling mencantumkan endpoint port bersama satu sama lain di `peers`; peer yang hanya menerima tidak perlu mengisi `peers`, dan peer yang hanya mengirim cukup tidak didaftarkan di peer lain. Tidak ada autentikasi bawaan; lindungi port bersama lewat WireGuard/firewall/LAN tepercaya.
 - Multidevice tetap per port: banyak port lokal dapat di-arm bersamaan, dan setiap port remote dari banyak peer mendapat slot vhci sendiri. Worker attach paralel per port, sementara langkah lokal pemilihan vhci + tulis `attach` diserialkan dengan mutex.
 - Bila salah satu thread (kirim atau terima) berhenti atau menerima signal, `PeerDaemon` menghentikan keduanya agar driver lokal di-restore dan attachment vhci miliknya di-detach.
 
@@ -324,9 +318,7 @@ Node mendial client (NAT-friendly), bukan sebaliknya:
 
 ```
 node                                          client
-  │ TCP connect ke client.listen ──────────────►│
-  │ "USBFLOW/1 AUTH <token>\n" ────────────────►│
-  │ ◄──────────────────────────── "USBFLOW/1 OK"│
+  │ TCP connect ke client.listen ──────────────►│  dispatcher cek byte '{'
   │ {"type":"hello", node_id, usbip_port, ...} ►│  daftar node + port
   │ ◄────────── {"type":"welcome","approved":…} │  approve/pending/reject
   │ {"type":"ping"} / {"type":"state"} ────────►│  push perubahan
@@ -335,7 +327,7 @@ node                                          client
 
 Pesan adalah satu baris JSON (`serde` tagged enum). Batas satu baris 256 KiB. `state` dikirim hanya ketika snapshot port berubah (snapshot kontrol tidak menyertakan `updated_at`, jadi tidak ada version churn tiap tick), sehingga client tidak perlu polling untuk melihat device baru. Node mengirim `ping` tiap 2 detik dan client menjawab `pong`; kedua sisi memutus koneksi yang tidak menerima pesan selama 6–10 detik supaya TCP half-open tidak membuat node tampak online selamanya.
 
-`welcome.approved = false` berarti node terdaftar tetapi port belum boleh dipakai. Client dapat menyetujui/menolak kapan saja; keputusan disimpan di `client.json` dan dikirim ulang lewat `welcome`.
+`welcome.approved = false` berarti node terdaftar tetapi port belum boleh dipakai. Client dapat menyetujui/menolak kapan saja; keputusan disimpan di `remote.json` dan dikirim ulang lewat `welcome`.
 
 ### 10.3 Client: rekonsiliasi attach
 
@@ -350,11 +342,11 @@ Setiap 100 ms client membandingkan keinginan dengan kenyataan:
 
 `device_key` dibentuk dari `busid:vid:pid:devnum:busnum:speed`. `devnum` berubah setiap re-enumerasi, jadi mode switch selalu terdeteksi walaupun busid tetap.
 
-Setiap attach berjalan di worker thread sendiri: handshake jaringan (`client::prepare_import`) paralel tanpa lock, sedangkan langkah lokal `client::attach_imported` (pilih vhci port + tulis `attach`) diserialkan dengan satu mutex. Jadi node yang lambat/tidak terjangkau tidak menunda attach port lain. Attachment yang berhasil dicatat di `client.json`; saat daemon start, hanya attachment yang tercatat dan cocok identitasnya (`devid`/`sockfd`/`busid`) yang di-detach, sehingga sisa run sebelumnya dibersihkan tanpa mengganggu port vhci milik proses lain.
+Setiap attach berjalan di worker thread sendiri: handshake jaringan (`client::prepare_import`) paralel tanpa lock, sedangkan langkah lokal `client::attach_imported` (pilih vhci port + tulis `attach`) diserialkan dengan satu mutex. Jadi node yang lambat/tidak terjangkau tidak menunda attach port lain. Attachment yang berhasil dicatat di `remote.json`; saat daemon start, hanya attachment yang tercatat dan cocok identitasnya (`devid`/`sockfd`/`busid`) yang di-detach, sehingga sisa run sebelumnya dibersihkan tanpa mengganggu port vhci milik proses lain.
 
 ### 10.4 Dashboard
 
-Kedua daemon menjalankan HTTP/1.1 minimal (tanpa framework, tanpa TLS) di `web_listen`:
+HTTP/1.1 minimal (tanpa framework, tanpa TLS) dilayani oleh listener bersama `PeerDaemon` di `listen` untuk kedua sisi:
 
 | Endpoint | Node | Client |
 |---|---|---|
@@ -365,15 +357,15 @@ Kedua daemon menjalankan HTTP/1.1 minimal (tanpa framework, tanpa TLS) di `web_l
 | `POST /api/nodes` | — | approve/reject/enable/disable/detach |
 | `POST /api/settings` | — | toggle auto-approve |
 
-Default bind `127.0.0.1`. Bila dashboard diekspos ke VPN, lindungi dengan firewall; tidak ada autentikasi HTTP karena kontrol penuh tetap memerlukan akses ke mesin.
+Karena listener yang sama juga menerima peer remote, alamat bind diatur oleh `listen` (default `0.0.0.0:3240`, disarankan IP privat VPN). Dashboard tidak punya autentikasi HTTP; lindungi dengan firewall/VPN atau SSH tunnel.
 
 Peer simetris menyajikan kedua tabel di atas dalam satu listener: dashboard utama di `/`, state gabungan di `/api/state`, dan rute peran di bawah `/send` (sisi kirim) serta `/receive` (sisi terima).
 
 ### 10.5 TUI dan editor config
 
-`usbflow tui` adalah program terminal (ratatui + crossterm) yang menjadi **client HTTP** dari endpoint dashboard di atas sekaligus editor lokal untuk `peer.toml`. URL default diturunkan dari `web_listen` di `peer.toml` (alamat unspecified `0.0.0.0`/`::` dipetakan ke loopback). TUI memetakan satu URL dasar menjadi `.../send` dan `.../receive`, dan bisa dioverride dengan `--url` (mis. lewat SSH tunnel/VPN).
+`usbflow tui` adalah program terminal (ratatui + crossterm) yang menjadi **client HTTP** dari endpoint dashboard di atas sekaligus editor lokal untuk `peer.toml`. URL default diturunkan dari `listen` di `peer.toml` (alamat unspecified `0.0.0.0`/`::` dipetakan ke loopback). TUI memetakan satu URL dasar menjadi `.../send` dan `.../receive`, dan bisa dioverride dengan `--url` (mis. lewat SSH tunnel/VPN).
 
-Layar `Pengaturan` (`3`) memuat `PeerConfig` draft dari file (atau `PeerConfig::default()` bila file belum ada). Semua field dapat diubah: identitas, listener, advertise, `peers`, web, state dir, seluruh knob runtime (`auto_approve`, `auto_attach`, grace/retry/timeout/max sessions/poll, `modprobe`, log level), serta `[auth]` (`required`, `token`, `token_file`, `min_token_len`). Field boolean di-toggle dengan `Space`/`Enter`; field teks/angka/list dibuka sebagai input overlay (token dimask). `s` memvalidasi struktur (`PeerConfig::validate_structure`, termasuk validasi endpoint/angka dan panjang token inline) lalu menulis file secara atomik dengan mode `0600` lewat `PeerConfig::save`; token file yang belum dibuat tetap boleh disimpan agar setup bisa diselesaikan sebelum file token ada. Bila file belum ada, layar Pengaturan menjadi layar awal. Perubahan file berlaku setelah daemon di-restart; TUI tidak menulis sysfs dan tetap bergantung pada API dashboard untuk aksi runtime.
+Layar `Pengaturan` (`3`) memuat `PeerConfig` draft dari file (atau `PeerConfig::default()` bila file belum ada). Semua field dapat diubah: identitas, `listen` (satu port bersama), advertise, `peers`, state dir, dan seluruh knob runtime (`auto_approve`, `auto_attach`, grace/retry/timeout/max sessions/poll, `modprobe`, `auto_authorize`, log level). Field boolean di-toggle dengan `Space`/`Enter`; field teks/angka/list dibuka sebagai input overlay. `s` memvalidasi struktur (`PeerConfig::validate_structure`, termasuk validasi endpoint/angka) lalu menulis file secara atomik dengan mode `0600` lewat `PeerConfig::save`. Bila file belum ada, layar Pengaturan menjadi layar awal. Perubahan file berlaku setelah daemon di-restart; TUI tidak menulis sysfs dan tetap bergantung pada API dashboard untuk aksi runtime.
 
 Desainnya sengaja tidak menyentuh sysfs atau USB/IP langsung:
 
@@ -386,8 +378,8 @@ Karena memakai API HTTP yang sama, TUI tidak menambah autentikasi baru: jangan e
 
 ### 10.6 Batas dan keamanan
 
-- Token yang sama melindungi kontrol dan USB/IP; tetap bukan enkripsi data.
-- Node dan client berjalan sebagai root karena menulis sysfs; dashboard tidak boleh diekspos ke internet.
+- Tidak ada autentikasi bawaan untuk HTTP, kontrol, maupun USB/IP; tetap bukan enkripsi data. Jalankan hanya di LAN tepercaya/WireGuard dan batasi firewall.
+- Node dan client berjalan sebagai root karena menulis sysfs; port bersama tidak boleh diekspos ke internet.
 - Satu port fisik hanya bisa dipakai satu client pada satu waktu.
 - Mode device yang lebih pendek dari waktu enumerasi + import tetap bisa terlewat; pre-arm memperkecil jendela, bukan menghilangkannya.
 - Restart daemon akan menutup sesi kernel; client akan attach ulang otomatis.

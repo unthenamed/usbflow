@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::auth;
 use crate::client::Endpoint;
 use crate::control::{ClientMsg, JsonStream, NodeMsg, PortState};
 use crate::daemon_state::now_millis;
@@ -26,7 +25,7 @@ use crate::server::{DeviceFilter, Server};
 use crate::sysfs::Sysfs;
 use crate::system;
 use crate::uevent;
-use crate::web::{self, Request, Response};
+use crate::web::{Request, Response};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -57,7 +56,7 @@ struct NodeMeta {
     node_id: String,
     name: String,
     version: String,
-    usbip_listen: String,
+    listen: String,
     advertise: Option<String>,
 }
 
@@ -78,30 +77,29 @@ struct NodeView {
 
 pub struct NodeDaemon {
     cfg: NodeConfig,
-    token: String,
     node_id: String,
     name: String,
     usbip_port: u16,
     ports: Arc<PortManager>,
+    server: Arc<Server>,
     shutdown: Arc<AtomicBool>,
     version: AtomicU64,
     links: Mutex<BTreeMap<String, LinkHandle>>,
     link_status: Mutex<BTreeMap<String, LinkState>>,
-    serve_web: bool,
 }
 
 impl NodeDaemon {
     pub fn new(cfg: NodeConfig) -> Result<Arc<Self>> {
-        Self::new_inner(cfg, true)
+        Self::new_inner(cfg)
     }
 
-    /// Build the export side without its own HTTP listener; used by the
-    /// symmetric peer daemon, which serves one combined dashboard/API.
+    /// Build the export side for the symmetric peer daemon, which owns the
+    /// one shared listener for HTTP, control and USB/IP.
     pub(crate) fn new_embedded(cfg: NodeConfig) -> Result<Arc<Self>> {
-        Self::new_inner(cfg, false)
+        Self::new_inner(cfg)
     }
 
-    fn new_inner(cfg: NodeConfig, serve_web: bool) -> Result<Arc<Self>> {
+    fn new_inner(cfg: NodeConfig) -> Result<Arc<Self>> {
         cfg.validate()?;
         if !system::sysfs_available() {
             anyhow::bail!("/sys/bus/usb is missing: the node daemon needs Linux sysfs");
@@ -109,11 +107,10 @@ impl NodeDaemon {
         if !system::is_root() {
             anyhow::bail!("usbflow must run as root to bind USB devices and write sysfs");
         }
-        let token = cfg.token()?;
         let usbip_port = cfg
-            .usbip_listen
+            .listen
             .parse::<SocketAddr>()
-            .context("invalid usbip_listen")?
+            .context("invalid listen address")?
             .port();
         let ports = Arc::new(PortManager::new(
             Sysfs::new(),
@@ -122,20 +119,26 @@ impl NodeDaemon {
             cfg.auto_authorize,
         )?);
         ports.apply_config_clients(cfg.clients.clone())?;
+        let filter_ports = Arc::clone(&ports);
+        let filter: DeviceFilter = Arc::new(move |busid, _vid_pid| filter_ports.is_enabled(busid));
+        let server = Server::new_with_filter(cfg.usbip_config(), Some(filter))?;
 
         Ok(Arc::new(Self {
             node_id: cfg.node_id(),
             name: cfg.name(),
-            token,
             usbip_port,
             ports,
+            server,
             shutdown: Arc::new(AtomicBool::new(false)),
             version: AtomicU64::new(1),
             links: Mutex::new(BTreeMap::new()),
             link_status: Mutex::new(BTreeMap::new()),
-            serve_web,
             cfg,
         }))
+    }
+
+    pub(crate) fn handle_usbip_connection(self: &Arc<Self>, stream: TcpStream, peer: SocketAddr) {
+        self.server.handle_incoming(stream, peer);
     }
 
     /// Shared flag that asks the daemon to stop; used by the combined
@@ -152,33 +155,6 @@ impl NodeDaemon {
         self.ports.start();
         self.ports.sync();
         self.version.fetch_add(1, Ordering::Relaxed);
-
-        let usbip_cfg = self.cfg.usbip_config(&self.token);
-        let filter_ports = Arc::clone(&self.ports);
-        let filter: DeviceFilter = Arc::new(move |busid, _vid_pid| filter_ports.is_enabled(busid));
-        let server = Server::new_with_filter(usbip_cfg, Some(filter))?;
-        let server_shutdown = Arc::clone(&self.shutdown);
-        let server_thread =
-            thread::Builder::new()
-                .name("usbflow-usbip".into())
-                .spawn(move || {
-                    if let Err(err) = server.run_with_shutdown(server_shutdown) {
-                        tracing::error!(error = %err, "USB/IP server stopped");
-                    }
-                })?;
-
-        if self.serve_web {
-            let web_handler: web::Handler = {
-                let this = Arc::clone(&self);
-                Arc::new(move |req| this.handle_http(req))
-            };
-            let web_addr = web::serve(
-                &self.cfg.web_listen,
-                web_handler,
-                Arc::clone(&self.shutdown),
-            )?;
-            tracing::info!(url = %format!("http://{web_addr}/"), "node dashboard");
-        }
 
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         if let Err(err) = uevent::spawn(event_tx) {
@@ -230,9 +206,9 @@ impl NodeDaemon {
         tracing::info!("stopping node; restoring local drivers");
         self.stop_links();
         self.ports.shutdown();
+        self.server.shutdown_all();
         let _ = monitor.join();
         let _ = supervisor.join();
-        let _ = server_thread.join();
         Ok(())
     }
 
@@ -357,14 +333,12 @@ impl NodeDaemon {
         let io_timeout = Duration::from_secs(self.cfg.handshake_timeout_secs);
         let resolve_timeout = io_timeout.min(Duration::from_secs(5));
         let addr = endpoint.resolve_one_timeout(resolve_timeout)?;
-        let mut stream = TcpStream::connect_timeout(&addr, resolve_timeout)
+        let stream = TcpStream::connect_timeout(&addr, resolve_timeout)
             .with_context(|| format!("cannot connect to {}", endpoint.display()))?;
         stream.set_nodelay(true).ok();
         let timeout = io_timeout;
         stream.set_read_timeout(Some(timeout)).ok();
         stream.set_write_timeout(Some(timeout)).ok();
-        auth::client_authenticate(&mut stream, &self.token)
-            .with_context(|| format!("client {} rejected authentication", endpoint.display()))?;
         stream.set_read_timeout(None).ok();
         stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
         let mut js = JsonStream::new(stream);
@@ -480,7 +454,7 @@ impl NodeDaemon {
                 node_id: self.node_id.clone(),
                 name: self.name.clone(),
                 version: VERSION.into(),
-                usbip_listen: self.cfg.usbip_listen.clone(),
+                listen: self.cfg.listen.clone(),
                 advertise: self.cfg.advertise.clone(),
             },
             ports,

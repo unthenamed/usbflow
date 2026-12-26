@@ -13,7 +13,6 @@ use usbip_proto::{
     OP_REQ_IMPORT, ST_DEV_BUSY, ST_DEV_ERR, ST_NODEV, ST_OK, USBIP_VERSION,
 };
 
-use crate::auth;
 use crate::vhci::{Vhci, VhciPort};
 use usbip_proto::USB_SPEED_SUPER;
 use usbip_proto::USB_SPEED_SUPER_PLUS;
@@ -164,20 +163,12 @@ pub struct ImportedDevice {
     pub stream: TcpStream,
 }
 
-pub fn connect(endpoint: &Endpoint, token: Option<&str>, timeout: Duration) -> Result<TcpStream> {
-    let mut stream = endpoint.connect(timeout)?;
-    if let Some(token) = token {
-        auth::client_authenticate(&mut stream, token)?;
-    }
-    Ok(stream)
+pub fn connect(endpoint: &Endpoint, timeout: Duration) -> Result<TcpStream> {
+    endpoint.connect(timeout)
 }
 
-pub fn list(
-    endpoint: &Endpoint,
-    token: Option<&str>,
-    timeout: Duration,
-) -> Result<Vec<ExportableDevice>> {
-    let mut stream = connect(endpoint, token, timeout)?;
+pub fn list(endpoint: &Endpoint, timeout: Duration) -> Result<Vec<ExportableDevice>> {
+    let mut stream = connect(endpoint, timeout)?;
     usbip_proto::send_op(&mut stream, OP_REQ_DEVLIST, 0)?;
     stream.flush().ok();
 
@@ -192,27 +183,13 @@ pub fn list(
     if header.code != OP_REP_DEVLIST {
         bail!("unexpected reply code {:#06x}", header.code);
     }
-    check_status(header).with_context(|| {
-        format!(
-            "server {} refused the device list{}",
-            endpoint.display(),
-            if token.is_none() {
-                " (does it require a token?)"
-            } else {
-                ""
-            }
-        )
-    })?;
+    check_status(header)
+        .with_context(|| format!("server {} refused the device list", endpoint.display()))?;
     usbip_proto::recv_devlist(&mut stream).context("reading device list")
 }
 
-pub fn import(
-    endpoint: &Endpoint,
-    busid: &str,
-    token: Option<&str>,
-    timeout: Duration,
-) -> Result<ImportedDevice> {
-    let mut stream = connect(endpoint, token, timeout)?;
+pub fn import(endpoint: &Endpoint, busid: &str, timeout: Duration) -> Result<ImportedDevice> {
+    let mut stream = connect(endpoint, timeout)?;
     usbip_proto::send_op(&mut stream, OP_REQ_IMPORT, 0)?;
     usbip_proto::send_busid(&mut stream, busid)?;
     stream.flush().ok();
@@ -266,13 +243,12 @@ pub struct AttachResult {
 pub fn attach(
     endpoint: &Endpoint,
     busid: &str,
-    token: Option<&str>,
     timeout: Duration,
     requested_port: Option<u32>,
     sys_root: &Path,
     allow_modprobe: bool,
 ) -> Result<AttachResult> {
-    let imported = prepare_import(endpoint, busid, token, timeout, sys_root, allow_modprobe)?;
+    let imported = prepare_import(endpoint, busid, timeout, sys_root, allow_modprobe)?;
     attach_imported(imported, requested_port, sys_root, allow_modprobe)
 }
 
@@ -284,7 +260,6 @@ pub fn attach(
 pub fn prepare_import(
     endpoint: &Endpoint,
     busid: &str,
-    token: Option<&str>,
     timeout: Duration,
     sys_root: &Path,
     allow_modprobe: bool,
@@ -297,7 +272,7 @@ pub fn prepare_import(
     if !vhci.ports()?.iter().any(|port| port.is_free()) {
         bail!("no free vhci port for an incoming device");
     }
-    import(endpoint, busid, token, timeout)
+    import(endpoint, busid, timeout)
 }
 
 /// Write an imported device into a free vhci port.
@@ -387,7 +362,7 @@ pub fn explain_io(err: &io::Error) -> Option<&'static str> {
         io::ErrorKind::ConnectionRefused => Some(
             "is `usbflow` running on the peer, and is the port reachable (WireGuard/firewall)?",
         ),
-        io::ErrorKind::TimedOut => Some("handshake timed out (network or token problem?)"),
+        io::ErrorKind::TimedOut => Some("handshake timed out (network/firewall/VPN problem?)"),
         _ => None,
     }
 }

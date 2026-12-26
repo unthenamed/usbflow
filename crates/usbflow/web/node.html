@@ -72,7 +72,7 @@
 <main>
   <div class="cards">
     <div class="card"><div class="label">Node ID</div><div class="value" id="node-id">—</div></div>
-    <div class="card"><div class="label">USB/IP listen</div><div class="value" id="usbip">—</div></div>
+    <div class="card"><div class="label">Listen (satu port)</div><div class="value" id="listen">—</div></div>
     <div class="card"><div class="label">Port aktif</div><div class="value" id="port-count">0</div></div>
     <div class="card"><div class="label">Client terhubung</div><div class="value" id="client-count">0</div></div>
   </div>
@@ -88,7 +88,7 @@
     <h2>Client</h2>
     <div id="clients"></div>
     <div class="row" style="margin-top:12px">
-      <input type="text" id="client-input" placeholder="10.8.0.2:3241">
+      <input type="text" id="client-input" placeholder="10.8.0.2:3240">
       <button class="primary" id="add-client-btn">Tambah client</button>
       <button id="refresh-btn">Segarkan</button>
     </div>
@@ -175,7 +175,7 @@ function render() {
   if (!state) return;
   $('node-id').textContent = state.node.node_id;
   $('node-sub').textContent = `${state.node.name} · v${state.node.version}`;
-  $('usbip').textContent = state.node.usbip_listen;
+  $('listen').textContent = state.node.listen;
   $('port-count').textContent = state.ports.filter((p) => p.enabled).length;
   $('client-count').textContent = state.clients.filter((c) => c.status === 'approved').length;
   renderPorts(state.ports);

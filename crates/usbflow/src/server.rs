@@ -19,7 +19,6 @@ use usbip_proto::{
     SDEV_ST_USED, ST_DEV_BUSY, ST_DEV_ERR, ST_ERROR, ST_NA, ST_NODEV, USBIP_VERSION,
 };
 
-use crate::auth::{self, FirstPacket};
 use crate::config::Config;
 use crate::export;
 use crate::state::{now_epoch, ExportRecord, StateStore};
@@ -30,7 +29,6 @@ use crate::system;
 pub struct Stats {
     pub connections: AtomicU64,
     pub imports: AtomicU64,
-    pub auth_failures: AtomicU64,
     pub errors: AtomicU64,
     pub active: AtomicUsize,
 }
@@ -50,7 +48,6 @@ pub type DeviceFilter = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 pub struct Server {
     cfg: Config,
     sysfs: Sysfs,
-    token: Option<String>,
     state: Mutex<StateStore>,
     sessions: Mutex<HashMap<String, Session>>,
     /// Serializes sysfs bind/unbind/handoff operations.
@@ -85,12 +82,10 @@ impl Server {
             bail!("usbip-host driver did not appear under /sys/bus/usb/drivers");
         }
 
-        let token = cfg.auth_token()?;
         let state = StateStore::load(cfg.state_file.as_deref())?;
         let server = Arc::new(Self {
             cfg,
             sysfs,
-            token,
             state: Mutex::new(state),
             sessions: Mutex::new(HashMap::new()),
             device_ops: Mutex::new(()),
@@ -215,40 +210,12 @@ impl Server {
             allow = ?self.cfg.allow,
             auto_bind = self.cfg.auto_bind,
             auto_unbind = self.cfg.auto_unbind,
-            auth_required = self.cfg.auth.required,
             "usbflow USB/IP server ready"
         );
-        if !self.cfg.auth.required && !bound.ip().is_loopback() {
-            tracing::warn!(
-                "listening on a non-loopback address without authentication; \
-                 restrict the port to WireGuard/Tailscale/firewall"
-            );
-        }
 
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((stream, peer)) => {
-                    self.stats.connections.fetch_add(1, Ordering::Relaxed);
-                    let active = self.stats.active.fetch_add(1, Ordering::Relaxed) + 1;
-                    if active > self.cfg.max_sessions {
-                        self.stats.active.fetch_sub(1, Ordering::Relaxed);
-                        tracing::warn!(%peer, active, "connection limit reached");
-                        continue;
-                    }
-                    let this = Arc::clone(&self);
-                    let spawned = thread::Builder::new()
-                        .name(format!("usbflow-{peer}"))
-                        .spawn(move || {
-                            let _guard = ActiveGuard(&this.stats.active);
-                            if let Err(err) = this.handle_connection(stream, peer) {
-                                tracing::warn!(%peer, error = %err, "connection failed");
-                            }
-                        });
-                    if let Err(err) = spawned {
-                        self.stats.active.fetch_sub(1, Ordering::Relaxed);
-                        tracing::error!(error = %err, "cannot spawn connection thread");
-                    }
-                }
+                Ok((stream, peer)) => self.handle_incoming(stream, peer),
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -274,32 +241,42 @@ impl Server {
                 .unwrap_or(true)
     }
 
-    fn handle_connection(self: &Arc<Self>, mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
+    /// Account for a connection accepted by a shared listener and serve it
+    /// on a worker thread.
+    pub(crate) fn handle_incoming(self: &Arc<Self>, stream: TcpStream, peer: SocketAddr) {
+        self.stats.connections.fetch_add(1, Ordering::Relaxed);
+        let active = self.stats.active.fetch_add(1, Ordering::Relaxed) + 1;
+        if active > self.cfg.max_sessions {
+            self.stats.active.fetch_sub(1, Ordering::Relaxed);
+            tracing::warn!(%peer, active, "connection limit reached");
+            return;
+        }
+        let this = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name(format!("usbflow-{peer}"))
+            .spawn(move || {
+                let _guard = ActiveGuard(&this.stats.active);
+                if let Err(err) = this.handle_connection(stream, peer) {
+                    tracing::warn!(%peer, error = %err, "connection failed");
+                }
+            });
+        if let Err(err) = spawned {
+            self.stats.active.fetch_sub(1, Ordering::Relaxed);
+            tracing::error!(error = %err, "cannot spawn connection thread");
+        }
+    }
+
+    pub(crate) fn handle_connection(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        peer: SocketAddr,
+    ) -> Result<()> {
         stream.set_nodelay(true).ok();
         let timeout = Duration::from_secs(self.cfg.handshake_timeout_secs);
         stream.set_read_timeout(Some(timeout)).ok();
         stream.set_write_timeout(Some(timeout)).ok();
 
-        let first = match auth::server_handshake(
-            &mut stream,
-            self.cfg.auth.required,
-            self.token.as_deref(),
-        ) {
-            Ok(first) => first,
-            Err(err) => {
-                if err.to_string().contains("authentication") {
-                    self.stats.auth_failures.fetch_add(1, Ordering::Relaxed);
-                }
-                return Err(err);
-            }
-        };
-
-        let header = match first {
-            FirstPacket::Op(header) => header,
-            FirstPacket::Authenticated => {
-                usbip_proto::recv_op(&mut stream).context("reading USB/IP header")?
-            }
-        };
+        let header = usbip_proto::recv_op(&mut stream).context("reading USB/IP header")?;
 
         if header.version != USBIP_VERSION {
             tracing::warn!(
@@ -686,7 +663,7 @@ impl Server {
         }
     }
 
-    fn shutdown_all(&self) {
+    pub(crate) fn shutdown_all(&self) {
         // Serialize with imports that may be in the middle of a kernel
         // handoff; any import still waiting for `device_ops` sees `shutdown`
         // and aborts before binding or handing off a socket.

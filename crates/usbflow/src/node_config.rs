@@ -1,8 +1,8 @@
 //! Internal sending-side configuration derived from `PeerConfig`.
 //!
 //! A *node* owns physical USB ports. It keeps the selected busids armed in the
-//! kernel stub driver, publishes their state to one or more clients and serves
-//! USB/IP on `usbip_listen`.
+//! kernel stub driver, publishes their state to one or more peers and serves
+//! USB/IP on the shared peer listener.
 
 use std::fs;
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::client::Endpoint;
-use crate::config::{parse_toml, AuthConfig, Config, DEFAULT_MIN_TOKEN_LEN};
+use crate::config::{parse_toml, Config, DEFAULT_PORT};
 use crate::system;
 
 pub const DEFAULT_NODE_CONFIG: &str = "/etc/usbflow/node.toml";
@@ -19,32 +19,27 @@ pub const DEFAULT_NODE_CONFIG: &str = "/etc/usbflow/node.toml";
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
-    /// Stable identity shown on clients. Defaults to the hostname.
+    /// Stable identity shown on peers. Defaults to the hostname.
     #[serde(default)]
     pub node_id: Option<String>,
     /// Human readable name. Defaults to `node_id`.
     #[serde(default)]
     pub name: Option<String>,
 
-    /// USB/IP listener. Clients connect here for the data plane.
-    #[serde(default = "default_usbip_listen")]
-    pub usbip_listen: String,
+    /// Shared peer listener used for USB/IP, control and dashboard.
+    #[serde(default = "default_listen")]
+    pub listen: String,
 
-    /// Address clients should connect to. Empty means "use the source IP of
+    /// Address peers should connect to. Empty means "use the source IP of
     /// the control connection", which is usually the WireGuard address.
     #[serde(default)]
     pub advertise: Option<String>,
 
-    /// Control endpoints of clients this node should register with.
+    /// Peer endpoints this node should register with.
     #[serde(default)]
     pub clients: Vec<String>,
 
-    /// Local management UI. Keep it on localhost and use an SSH tunnel if the
-    /// laptop is remote.
-    #[serde(default = "default_node_web")]
-    pub web_listen: String,
-
-    /// Where the selected ports and client list are persisted.
+    /// Where the selected ports and peer list are persisted.
     #[serde(default = "default_node_state")]
     pub state_file: PathBuf,
 
@@ -66,10 +61,6 @@ pub struct NodeConfig {
 
     #[serde(default)]
     pub log_level: Option<String>,
-
-    /// Shared secret for control and USB/IP. A node always requires one.
-    #[serde(default)]
-    pub auth: AuthConfig,
 }
 
 impl Default for NodeConfig {
@@ -77,10 +68,9 @@ impl Default for NodeConfig {
         Self {
             node_id: None,
             name: None,
-            usbip_listen: default_usbip_listen(),
+            listen: default_listen(),
             advertise: None,
             clients: Vec::new(),
-            web_listen: default_node_web(),
             state_file: default_node_state(),
             modprobe: true,
             auto_authorize: true,
@@ -88,7 +78,6 @@ impl Default for NodeConfig {
             max_sessions: default_max_sessions(),
             session_poll_secs: default_poll(),
             log_level: None,
-            auth: AuthConfig::default(),
         }
     }
 }
@@ -103,12 +92,9 @@ impl NodeConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.usbip_listen
+        self.listen
             .parse::<std::net::SocketAddr>()
-            .with_context(|| format!("invalid usbip_listen {:?}", self.usbip_listen))?;
-        self.web_listen
-            .parse::<std::net::SocketAddr>()
-            .with_context(|| format!("invalid web_listen {:?}", self.web_listen))?;
+            .with_context(|| format!("invalid listen {:?}", self.listen))?;
         if self.handshake_timeout_secs == 0 {
             bail!("`handshake_timeout_secs` must be greater than zero");
         }
@@ -117,9 +103,6 @@ impl NodeConfig {
         }
         if self.max_sessions == 0 {
             bail!("`max_sessions` must be greater than zero");
-        }
-        if self.auth.min_token_len < DEFAULT_MIN_TOKEN_LEN {
-            bail!("auth.min_token_len must be at least {DEFAULT_MIN_TOKEN_LEN}");
         }
         let id = self.node_id();
         if id.len() > 64
@@ -140,7 +123,6 @@ impl NodeConfig {
                     .with_context(|| format!("invalid advertise address {advertise:?}"))?;
             }
         }
-        self.token()?;
         Ok(())
     }
 
@@ -171,25 +153,10 @@ impl NodeConfig {
         self.name.clone().unwrap_or_else(|| self.node_id())
     }
 
-    pub fn token(&self) -> Result<String> {
-        let token = self
-            .auth
-            .resolved_token()?
-            .context("node config needs [auth] token or token_file")?;
-        if token.len() < DEFAULT_MIN_TOKEN_LEN.max(self.auth.min_token_len) {
-            bail!(
-                "auth token is too short ({} < {} bytes); use `openssl rand -hex 32`",
-                token.len(),
-                DEFAULT_MIN_TOKEN_LEN.max(self.auth.min_token_len)
-            );
-        }
-        Ok(token)
-    }
-
     /// Static USB/IP config. The dynamic port filter is supplied separately.
-    pub fn usbip_config(&self, token: &str) -> Config {
-        let mut cfg = Config {
-            listen: self.usbip_listen.clone(),
+    pub fn usbip_config(&self) -> Config {
+        Config {
+            listen: self.listen.clone(),
             allow: vec!["*".into()],
             deny: Vec::new(),
             export: Vec::new(),
@@ -205,15 +172,7 @@ impl NodeConfig {
             session_poll_secs: self.session_poll_secs,
             state_file: None,
             log_level: self.log_level.clone(),
-            auth: AuthConfig {
-                required: true,
-                token: Some(token.to_string()),
-                token_file: None,
-                min_token_len: DEFAULT_MIN_TOKEN_LEN,
-            },
-        };
-        cfg.auth.required = true;
-        cfg
+        }
     }
 
     pub fn log_level(&self) -> &str {
@@ -221,11 +180,8 @@ impl NodeConfig {
     }
 }
 
-fn default_usbip_listen() -> String {
-    "0.0.0.0:3240".into()
-}
-fn default_node_web() -> String {
-    "127.0.0.1:8080".into()
+fn default_listen() -> String {
+    format!("0.0.0.0:{DEFAULT_PORT}")
 }
 fn default_node_state() -> PathBuf {
     PathBuf::from("/var/lib/usbflow/node.json")

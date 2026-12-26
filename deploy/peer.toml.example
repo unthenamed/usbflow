@@ -2,46 +2,39 @@
 #
 # File ini bisa dibuat dan diubah seluruhnya dari TUI: jalankan `usbflow tui`,
 # buka layar Pengaturan (3), ubah setelan, lalu tekan s untuk menyimpan.
-# Di layar Pengaturan: p start/restart daemon, x stop, g generate token file,
-# dan c salin token ke clipboard terminal (OSC 52).
+# Di layar Pengaturan: p start/restart daemon, x stop.
 #
 # Every peer is symmetric: it can export local USB ports (Kirim) and attach
 # ports advertised by other peers (Terima) at the same time. One config, one
-# state directory, one dashboard/TUI endpoint.
+# shared port, one state directory, one dashboard/TUI endpoint.
 #
-# Run on WireGuard/Tailscale addresses. USB/IP data is not encrypted by the
-# userspace control plane; see README "Keamanan".
+# No authentication is built in yet; keep the port on WireGuard/Tailscale or
+# behind a strict firewall. USB/IP data is also plaintext on the wire.
 
 # Stable identity shown on other peers. Defaults to the hostname. A control
 # link presenting this same id (the host dialing itself) is rejected.
 peer_id = "laptop-rumah"
 name = "Laptop Rumah"
 
-# USB/IP listener used by remote peers for the data plane.
-usbip_listen = "10.8.0.1:3240"
+# Shared listener for USB/IP, peer control and the dashboard/TUI.
+listen = "10.8.0.3:3240"
 
-# Address peers should use for USB/IP. Empty means "use the source IP of the
-# control connection". A bare host uses usbip_listen's port; a full host:port
-# overrides both.
-# advertise = "10.8.0.1:3240"
+# Address other peers should use for USB/IP and control. Empty means "use the
+# source IP of the control connection" with the local port; a bare host uses
+# listen's port, and a full host:port overrides both.
+# advertise = "10.8.0.3:3240"
 
-# Control listener that accepts inbound control links from other peers.
-control_listen = "10.8.0.1:3241"
-
-# Control endpoints this peer dials out to (NAT-friendly). For two-way
-# exchange, list the other peer here and also list this peer's control
-# endpoint in the other peer's config.
-peers = ["10.8.0.2:3241"]
-
-# Combined dashboard/TUI endpoint. Keep it on localhost or a VPN address.
-web_listen = "127.0.0.1:8080"
+# Shared-port endpoints this peer dials out to (NAT-friendly). For two-way
+# exchange, list the other peer here and also list this peer's endpoint in the
+# other peer's `peers`.
+peers = ["10.8.0.1:3240"]
 
 # Persistent state: local.json (selected ports + outbound peer list) and
 # remote.json (approvals, per-port toggles, owned vhci attachments).
 state_dir = "/var/lib/usbflow"
 
-# Accept any peer that presents the shared token. Approval can still be
-# revoked in the dashboard/TUI; the choice is persisted in remote.json.
+# Accept any peer that connects. Approval can still be revoked in the
+# dashboard/TUI; the choice is persisted in remote.json.
 auto_approve = true
 
 # Attach enabled remote ports automatically.
@@ -65,8 +58,3 @@ auto_authorize = true
 
 # error | warn | info | debug | trace
 log_level = "info"
-
-[auth]
-required = true
-token_file = "/etc/usbflow/token"
-# token = "change-me-to-a-long-random-value"
