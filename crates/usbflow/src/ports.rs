@@ -263,8 +263,8 @@ impl PortManager {
         }
         if !system::ensure_module("usbip-host", self.modprobe)? {
             bail!(
-                "kernel driver usbip-host is not available; install the usbip kernel modules \
-                 and run `modprobe usbip-host`"
+                "kernel driver usbip-host is not available; install/load the kernel usbip \
+                 modules and run `modprobe usbip-host` (the usbip CLI package is not needed)"
             );
         }
         if !self.sysfs.usbip_host_dir().is_dir() {

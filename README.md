@@ -70,15 +70,30 @@ Kedua mesin:
 - Root untuk menulis sysfs, bind `usbip-host`, dan attach `vhci-hcd`.
 - Rust 1.75+ untuk build.
 
-```bash
-# Debian / Ubuntu
-sudo apt install usbip linux-tools-generic
-sudo modprobe usbip-host vhci-hcd
+`usbflow` **tidak memerlukan paket/CLI `usbip`**; ia bekerja langsung lewat
+sysfs dan modul kernel. Cukup pastikan modulnya tersedia dan bisa dimuat:
 
-# Fedora
-sudo dnf install usbip
+```bash
 sudo modprobe usbip-host vhci-hcd
 ```
+
+Jika `modprobe` gagal karena modul tidak ada, pasang paket modul kernel yang
+sesuai dengan kernel Anda. Nama paketnya tergantung distro/kernel; di
+Debian/Ubuntu sering `linux-modules-extra-$(uname -r)`, di Fedora
+`kernel-modules-extra`:
+
+```bash
+# Debian / Ubuntu (opsional, hanya jika modul belum tersedia)
+sudo apt update
+sudo apt install "linux-modules-extra-$(uname -r)"
+
+# Fedora (opsional)
+sudo dnf install kernel-modules-extra
+```
+
+Paket `usbip`/`linux-tools-generic` hanya berisi utilitas CLI `usbip` dan tidak
+dipakai oleh `usbflow` (dan di sebagian distro tidak tersedia atau sudah
+direname).
 
 ### 2. Build & install
 

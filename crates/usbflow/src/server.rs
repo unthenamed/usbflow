@@ -77,8 +77,8 @@ impl Server {
         }
         if !sysfs.usbip_host_dir().is_dir() && !system::ensure_module("usbip-host", cfg.modprobe)? {
             bail!(
-                "usbip-host is not available; install the usbip kernel modules \
-                 (Debian/Ubuntu: `apt install usbip`, Fedora: `dnf install usbip`)"
+                "usbip-host is not available; install/load the kernel usbip modules \
+                 (`modprobe usbip-host`; usbflow does not need the usbip CLI package)"
             );
         }
         if !sysfs.usbip_host_dir().is_dir() {

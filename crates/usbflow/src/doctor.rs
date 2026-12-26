@@ -73,7 +73,7 @@ pub fn run_checks(cfg: Option<&Config>) -> Vec<Check> {
     } else {
         Check::fail(
             "usbip-host",
-            "missing: install the usbip kernel modules and run `modprobe usbip-host`",
+            "missing: install/load the kernel usbip modules and run `modprobe usbip-host` (CLI package `usbip` is not required)",
         )
     });
     checks.push(match Vhci::locate(sysfs.root()) {
