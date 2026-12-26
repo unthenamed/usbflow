@@ -367,6 +367,8 @@ sudo usbflow ports --config /etc/usbflow/peer.toml
 | `usbip-host is not available` | `sudo modprobe usbip-host`; cek `ls /sys/bus/usb/drivers/usbip-host`. Jika modul tidak ada, pasang paket modul kernel seperti di atas. |
 | Peer di dashboard/TUI `offline` atau log `connection timed out` | Cek VPN dulu: `sudo wg show` (harus ada handshake baru) atau status Tailscale. Pastikan firewall mengizinkan TCP `3240` (port bersama) dari subnet VPN, lalu cek `systemctl status usbflow-peer` dan `sudo usbflow check` di peer tujuan. |
 | Android ADB tetap `present`/`exported` lalu hilang | Pastikan `usbguard` terpasang/aktif dan aturan `block with-interface one-of { ff:42:01 }` berada sebelum `allow`; `auto_authorize` di config harus `true`. Lihat [Android ADB](#android-adb-usb-debugging). |
+| `adb devices` di mesin penerima: `no permissions` | Pasang `android-udev-rules` (biasanya terbawa paket `adb`), tambahkan user ke grup `plugdev` (`sudo usermod -aG plugdev $USER`), restart `adb` server, lalu login ulang atau jalankan ulang sesi. Pastikan device muncul sebagai `root:plugdev` dengan mode `0660`. |
+| `adb devices` menampilkan `unauthorized` | Buka kunci layar HP dan setujui prompt **Allow USB debugging** untuk kunci ADB mesin penerima. |
 | `Connection refused` | Daemon belum jalan, bind ke IP VPN yang salah, atau firewall. |
 | Peer tidak muncul di Terima | Peer pengirim harus mendial `listen` peer penerima; cek `peers` di layar Atur dan `journalctl -u usbflow-peer -f`. |
 | Device tidak muncul setelah attach | Cek `dmesg`, `usbflow tui` layar Terima, dan `usbip_status`. |
