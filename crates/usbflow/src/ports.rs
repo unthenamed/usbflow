@@ -24,6 +24,7 @@ use crate::daemon_state::{load_or_default, now_millis, save, NodeState};
 use crate::export;
 use crate::sysfs::{is_safe_busid, LocalDevice, Sysfs, USBIP_HOST_DRIVER};
 use crate::system;
+use crate::usbguard::UsbGuard;
 
 const BIND_RETRY: Duration = Duration::from_millis(500);
 
@@ -53,6 +54,7 @@ pub struct PortManager {
     state_path: PathBuf,
     modprobe: bool,
     auto_authorize: bool,
+    usbguard: UsbGuard,
     ops: Mutex<()>,
     inner: Mutex<Inner>,
     version: AtomicU64,
@@ -66,12 +68,23 @@ impl PortManager {
         modprobe: bool,
         auto_authorize: bool,
     ) -> Result<Self> {
+        Self::with_usbguard(sysfs, state_path, modprobe, auto_authorize, UsbGuard::new())
+    }
+
+    fn with_usbguard(
+        sysfs: Sysfs,
+        state_path: PathBuf,
+        modprobe: bool,
+        auto_authorize: bool,
+        usbguard: UsbGuard,
+    ) -> Result<Self> {
         let state: NodeState = load_or_default(&state_path)?;
         Ok(Self {
             sysfs,
             state_path,
             modprobe,
             auto_authorize,
+            usbguard,
             ops: Mutex::new(()),
             inner: Mutex::new(Inner {
                 state,
@@ -210,6 +223,11 @@ impl PortManager {
     /// Arm everything that was enabled in the previous run.
     pub fn start(&self) {
         let enabled = self.enabled_ports();
+        let enabled_set: BTreeSet<String> = enabled.iter().cloned().collect();
+        let released = self
+            .usbguard
+            .reconcile(&enabled_set, self.auto_authorize, true);
+        self.restore_released_authorization(&released);
         for busid in enabled {
             let _guard = self.ops.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(err) = self.enable_locked(&busid) {
@@ -232,7 +250,13 @@ impl PortManager {
             bail!("the node is shutting down");
         }
         if enabled {
-            self.enable_locked(busid)?;
+            if let Err(err) = self.enable_locked(busid) {
+                self.usbguard.release_port(busid);
+                if self.auto_authorize {
+                    self.restore_released_authorization(&[busid.to_string()]);
+                }
+                return Err(err);
+            }
             let mut inner = self.lock();
             inner.state.enabled_ports.insert(busid.to_string());
             inner.errors.remove(busid);
@@ -290,6 +314,9 @@ impl PortManager {
                 bail!("hubs are not exported; select a downstream port instead");
             }
         }
+        if self.auto_authorize {
+            self.usbguard.protect_port(busid);
+        }
         export::arm(&self.sysfs, busid)?;
         if let Some(dev) = dev {
             if dev.driver.as_deref() != Some(USBIP_HOST_DRIVER) {
@@ -304,16 +331,42 @@ impl PortManager {
         if !is_safe_busid(busid) {
             bail!("invalid busid {busid:?}");
         }
-        if let Some(dev) = self.sysfs.find(busid)? {
-            if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
-                export::unbind(&self.sysfs, busid, None)
-                    .with_context(|| format!("cannot release {busid} from usbip-host"))?;
+        let mut release_result = Ok(());
+        match self.sysfs.find(busid) {
+            Ok(Some(dev)) => {
+                if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
+                    if let Err(err) = export::unbind(&self.sysfs, busid, None) {
+                        release_result = Err(err)
+                            .with_context(|| format!("cannot release {busid} from usbip-host"));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                release_result =
+                    Err(err).with_context(|| format!("cannot inspect USB device {busid}"));
             }
         }
         if self.sysfs.usbip_host_dir().is_dir() && export::is_armed(&self.sysfs, busid) {
             let _ = export::disarm(&self.sysfs, busid);
         }
-        Ok(())
+        self.usbguard.release_port(busid);
+        if self.auto_authorize {
+            self.restore_released_authorization(&[busid.to_string()]);
+        }
+        release_result
+    }
+
+    fn restore_released_authorization(&self, busids: &[String]) {
+        for busid in busids {
+            if let Err(err) = export::restore_local_authorization(&self.sysfs, busid) {
+                tracing::debug!(
+                    %busid,
+                    error = %err,
+                    "cannot restore local device authorization"
+                );
+            }
+        }
     }
 
     /// Reconcile the kernel with the selected port set. Called on every uevent
@@ -327,6 +380,15 @@ impl PortManager {
             .into_iter()
             .any(|busid| !enabled.contains(&busid));
         if enabled.is_empty() && !stale {
+            let _guard = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+            if self.stopping.load(Ordering::Relaxed) {
+                return;
+            }
+            let enabled: BTreeSet<String> = self.enabled_ports().into_iter().collect();
+            let released = self
+                .usbguard
+                .reconcile(&enabled, self.auto_authorize, false);
+            self.restore_released_authorization(&released);
             return;
         }
         if !enabled.is_empty() && self.ensure_host().is_err() {
@@ -344,6 +406,10 @@ impl PortManager {
         }
         // The selection may have changed while we waited for the lock.
         let enabled: BTreeSet<String> = self.enabled_ports().into_iter().collect();
+        let released = self
+            .usbguard
+            .reconcile(&enabled, self.auto_authorize, false);
+        self.restore_released_authorization(&released);
         // Capture stale entries now, but release them only after the enabled
         // ports are reconciled. A slow unbind on a disabled port must not delay
         // a device that just appeared on an active port.
@@ -726,5 +792,36 @@ mod tests {
         // just records the command.
         let match_busid = fs::read_to_string(host.join("match_busid")).unwrap();
         assert_eq!(match_busid, "del 1-4");
+    }
+
+    #[test]
+    fn enabling_and_disabling_port_updates_usbguard_guard() {
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("bus/usb/drivers/usbip-host");
+        fs::create_dir_all(&host).unwrap();
+        fs::write(host.join("match_busid"), "").unwrap();
+        let fake = crate::usbguard::tests::fake_usbguard(root.path());
+        fs::write(root.path().join("rules.state"), "").unwrap();
+        let manager = PortManager::with_usbguard(
+            Sysfs::with_root(root.path()),
+            root.path().join("state.json"),
+            false,
+            true,
+            UsbGuard::with_program(fake),
+        )
+        .unwrap();
+
+        manager.set_enabled("1-4", true).unwrap();
+        let rules = fs::read_to_string(root.path().join("rules.state")).unwrap();
+        assert!(rules.contains("block via-port \"1-4\" label \"usbflow\""));
+
+        manager.set_enabled("1-4", false).unwrap();
+        let rules = fs::read_to_string(root.path().join("rules.state")).unwrap();
+        assert!(
+            rules.trim().is_empty(),
+            "disabled port guard must be removed: {rules}"
+        );
+        let allow = fs::read_to_string(root.path().join("allow.log")).unwrap();
+        assert!(allow.contains("via-port \"1-4\""));
     }
 }

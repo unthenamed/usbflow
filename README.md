@@ -7,7 +7,7 @@
   ![Rust](https://img.shields.io/badge/Rust-1.75%2B-818CF8?style=flat-square&logo=rust&logoColor=white)
   ![Linux](https://img.shields.io/badge/Linux-usbip--host%20%2B%20vhci--hcd-0EA5E9?style=flat-square&logo=linux&logoColor=white)
   ![USB/IP](https://img.shields.io/badge/USB%2FIP-v1.1.1-C084FC?style=flat-square)
-  ![Tests](https://img.shields.io/badge/tests-70%20passing-22C55E?style=flat-square)
+  ![Tests](https://img.shields.io/badge/tests-77%20passing-22C55E?style=flat-square)
 
   <h3>Forward USB device antar mesin Linux secara realtime — seolah dicolok langsung.</h3>
 
@@ -41,6 +41,7 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 - **Semua pengaturan tersedia di TUI.** Tekan `s` di layar **Atur** (`4`) untuk validasi dan menyimpan perubahan secara atomik dengan mode `0600`. Jika config belum ada, `usbflow tui` langsung membuka layar Atur.
 - **Multi-device dan multi-peer.** Satu peer dapat mengirim banyak port fisik sekaligus dan menerima banyak port dari banyak peer. Handshake jaringan berjalan paralel per port; hanya langkah attach lokal yang diserialkan.
 - **Tahan replug dan mode switch.** Port tetap di-*arm* di `usbip-host/match_busid` walaupun sedang kosong. Saat device dicabut, di-replug, atau berganti mode, port tetap milik usbflow dan device baru langsung diekspor ulang.
+- **USBGuard dinamis.** Jika `auto_authorize` aktif dan USBGuard berjalan, usbflow memasang aturan sementara `block via-port "<busid>" label "usbflow"` untuk setiap port aktif, lalu mengotorisasi device setelah `usbip-host` bind. Aturan dihapus saat port dinonaktifkan/shutdown dan sisa aturan dibersihkan saat start; usbflow tidak menambah kebijakan permanen dan tidak menyentuh aturan lain.
 - **Simetris tanpa saling kunci.** Peer menolak koneksi kontrol yang membawa `peer_id`-nya sendiri, jadi salah konfigurasi endpoint diri tidak akan membuat device ter-attach balik ke mesin asal. Untuk saling kirim, daftarkan endpoint port bersama satu sama lain di `peers`; peer yang hanya menerima cukup tidak mengisi `peers`, dan peer yang hanya mengirim cukup tidak perlu didaftarkan di peer lain.
 
 ## Fitur
@@ -56,7 +57,7 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 | **Deteksi cepat** | Uevent netlink dengan polling fallback, ditambah deteksi vhci mati dan attach ulang otomatis setelah peer restart atau sesi USB/IP putus. |
 | **Persistent state** | `local.json` dan `remote.json` di `state_dir`. |
 | **Hardening** | Validasi busid anti path-traversal, penolakan hub/virtual device, atomic config/state write, serta dashboard dengan pengecekan Host/Origin, batas koneksi, escaping output, dan header keamanan. |
-| **Test** | Test unit + integrasi TCP untuk protokol USB/IP, config, TUI HTTP/config editor, router API peer, dan klasifikasi protokol port bersama. |
+| **Test** | Test unit + integrasi TCP untuk protokol USB/IP, config, USBGuard dinamis, TUI HTTP/config editor, router API peer, dan klasifikasi protokol port bersama. |
 
 ---
 
@@ -73,7 +74,7 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 | Root (`sudo`) | Wajib | Menulis sysfs, bind `usbip-host`, attach `vhci-hcd`, dan mengelola service. |
 | `git`, `make`, linker C, Rust 1.75+ (`rustc` + `cargo`) | Wajib jika build dari source | Linker C: `build-essential` (Debian/Ubuntu) atau `gcc` (Fedora). |
 | systemd | Disarankan | Untuk service `usbflow-peer`; menjalankan di foreground tetap bisa tanpa systemd. |
-| `usbguard` | Opsional | Hanya untuk mengekspor HP Android dengan ADB/USB debugging di mesin pengirim; lihat [Android ADB](#android-adb-usb-debugging). |
+| `usbguard` | Opsional | Untuk mengekspor HP Android dengan ADB/USB debugging di mesin pengirim; usbflow mengelola aturan port sementara secara dinamis saat service aktif. Lihat [Android ADB](#android-adb-usb-debugging). |
 | WireGuard (`wg`) / Tailscale | Wajib bila lewat jaringan tidak tepercaya | Enkripsi transport. USB/IP dan kontrol tidak punya autentikasi bawaan serta data USB plaintext; jangan lewat internet tanpa VPN. |
 
 Cek dan muat modul di **kedua mesin**:
@@ -366,7 +367,7 @@ sudo usbflow ports --config /etc/usbflow/peer.toml
 | `vhci-hcd is not available` | `sudo modprobe vhci-hcd`; jika modul tidak ada pasang paket modul kernel (`linux-modules-extra-$(uname -r)` di Debian/Ubuntu, `kernel-modules-extra` di Fedora). Paket CLI `usbip` tidak diperlukan. |
 | `usbip-host is not available` | `sudo modprobe usbip-host`; cek `ls /sys/bus/usb/drivers/usbip-host`. Jika modul tidak ada, pasang paket modul kernel seperti di atas. |
 | Peer di dashboard/TUI `offline` atau log `connection timed out` | Cek VPN dulu: `sudo wg show` (harus ada handshake baru) atau status Tailscale. Pastikan firewall mengizinkan TCP `3240` (port bersama) dari subnet VPN, lalu cek `systemctl status usbflow-peer` dan `sudo usbflow check` di peer tujuan. |
-| Android ADB tetap `present`/`exported` lalu hilang | Pastikan `usbguard` terpasang/aktif dan aturan `block with-interface one-of { ff:42:01 }` berada sebelum `allow`; `auto_authorize` di config harus `true`. Lihat [Android ADB](#android-adb-usb-debugging). |
+| Android ADB tetap `present`/`exported` lalu hilang | Pastikan `usbguard` terpasang dan service-nya aktif (cek layar **Sistem** atau `systemctl status usbguard`), serta `auto_authorize = true` di config. usbflow otomatis memasang aturan sementara per port dan membersihkan sisa aturan saat restart. Lihat [Android ADB](#android-adb-usb-debugging). |
 | `adb devices` di mesin penerima: `no permissions` | Pasang `android-udev-rules` (biasanya terbawa paket `adb`), tambahkan user ke grup `plugdev` (`sudo usermod -aG plugdev $USER`), restart `adb` server, lalu login ulang atau jalankan ulang sesi. Pastikan device muncul sebagai `root:plugdev` dengan mode `0660`. |
 | `adb devices` menampilkan `unauthorized` | Buka kunci layar HP dan setujui prompt **Allow USB debugging** untuk kunci ADB mesin penerima. |
 | `Connection refused` | Daemon belum jalan, bind ke IP VPN yang salah, atau firewall. |
@@ -393,35 +394,52 @@ Pilihan solusi:
   server` di laptop lalu arahkan klien di VPS dengan
   `ADB_SERVER_SOCKET=tcp:10.8.0.3:5037 adb devices` (batasi akses firewall).
   Alternatifnya aktifkan Wireless Debugging di HP.
-- **USBGuard (didukung otomatis oleh usbflow):** blokir interface ADB agar
-  device tidak dikonfigurasi driver generik sebelum `usbip-host` melakukan
-  bind. Setelah bind berhasil, usbflow otomatis memanggil
-  `usbguard allow-device via-port "<busid>"`; bila CLI/daemon USBGuard tidak
-  tersedia, usbflow menulis `authorized=1` ke sysfs lalu memverifikasinya.
-  Hanya device pada port yang di-enable di usbflow yang diotorisasi. Perilaku
-  ini bisa dimatikan lewat setelan `Auto-authorize (USBGuard)` di layar
-  **Atur** TUI (atau `auto_authorize = false` di `peer.toml`) bila Anda ingin
-  mengatur otorisasi sepenuhnya sendiri.
+- **USBGuard (dikelola dinamis oleh usbflow):** saat port di-enable,
+  usbflow menambahkan aturan **temporary** di awal rule set USBGuard:
 
-  Contoh aturan di `/etc/usbguard/rules.conf` (gabungkan dengan aturan yang
-  sudah ada; jangan menimpa kebijakan yang sedang dipakai):
+  ```text
+  block via-port "<busid>" label "usbflow"
+  ```
+
+  Dengan begitu device baru di port tersebut tetap `unauthorized` sampai
+  `usbip-host` memilikinya, sehingga driver generik tidak sempat
+  mengonfigurasi dan mereset gadget ADB/MTP. Setelah bind berhasil, usbflow
+  memanggil `usbguard allow-device via-port "<busid>"`. Saat port dinonaktifkan
+  atau daemon shutdown, aturan sementara dihapus dan device dikembalikan ke
+  driver lokal; saat start, sisa aturan berlabel `usbflow` dari crash
+  sebelumnya dibersihkan otomatis. usbflow tidak menambah kebijakan permanen
+  dan tidak menyentuh aturan lain; perlu dicatat `usbguard remove-rule` dapat
+  menulis ulang `rules.conf` dengan rule set yang sedang aktif. Bila
+  CLI/daemon USBGuard tidak tersedia, usbflow fallback menulis `authorized=1`
+  ke sysfs lalu memverifikasinya.
+
+  ```bash
+  sudo apt install usbguard   # Fedora: sudo dnf install usbguard
+  sudo systemctl enable --now usbguard
+  ```
+
+  Kebijakan dasar USBGuard tetap harus mengizinkan device normal (misalnya
+  baris `allow` di akhir `rules.conf`; tanpa itu USBGuard memblokir semua
+  device). `install.sh --with-usbguard` menyiapkan kebijakan awal ini bila
+  `/etc/usbguard/rules.conf` belum ada:
 
   ```text
   block with-interface one-of { ff:42:01 }
   allow
   ```
 
-  ```bash
-  sudo apt install usbguard
-  sudo chmod 0600 /etc/usbguard/rules.conf
-  sudo systemctl enable --now usbguard
-  ```
+  Aturan global `ff:42:01` itu tetap berguna untuk HP yang sudah tercolok
+  sebelum usbflow start; aturan per-port sementara menjaga mode switch
+  ADB/MTP selama port aktif. Perilaku dinamis ini bisa dimatikan lewat setelan
+  `Auto-authorize (USBGuard)` di layar **Atur** TUI (atau
+  `auto_authorize = false` di `peer.toml`) bila Anda ingin mengatur otorisasi
+  sepenuhnya sendiri.
 
-  Urutan aturan penting: aturan `block` harus sebelum `allow`. Untuk HP yang
-  sudah tercolok saat boot, tambahkan `usbcore.authorized_default=0` pada
-  kernel command line agar device tidak sempat dikonfigurasi driver generik
-  sebelum USBGuard dan usbflow siap. Unit `usbflow-peer.service` juga sudah
-  diurutkan setelah `usbguard.service` bila layanan itu aktif.
+  Untuk HP yang sudah tercolok saat boot, tambahkan
+  `usbcore.authorized_default=0` pada kernel command line agar device tidak
+  sempat dikonfigurasi driver generik sebelum USBGuard dan usbflow siap. Unit
+  `usbflow-peer.service` juga sudah diurutkan setelah `usbguard.service` bila
+  layanan itu aktif.
 - **Patch kernel `usbip-host`:** tambahkan callback `.match` pada
   `struct usb_device_driver stub_driver` yang memakai tabel `match_busid`.
   Dengan begitu `usbip-host` mengambil alih device pada enumerasi pertama
@@ -467,6 +485,7 @@ usbflow/
 │       │   ├── sysfs.rs         # enumerasi USB dari sysfs
 │       │   ├── vhci.rs          # parser status + attach/detach vhci
 │       │   ├── export.rs        # bind/unbind usbip-host, restore driver
+│       │   ├── usbguard.rs      # aturan port sementara USBGuard dinamis
 │       │   └── bin/usbflow.rs   # CLI: daemon default, tui, check, ports
 │       ├── web/peer.html        # dashboard gabungan Kirim/Terima
 │       └── tests/handshake.rs   # integrasi TCP

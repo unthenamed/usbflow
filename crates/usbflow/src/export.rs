@@ -15,8 +15,6 @@
 //!   echo "del <busid>" > .../usbip-host/match_busid
 //!   echo "<busid>" > .../usbip-host/rebind   (reprobe normal drivers)
 
-use std::io::Read;
-use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -289,7 +287,7 @@ fn ensure_authorized_inner(sysfs: &Sysfs, busid: &str, use_usbguard_cli: bool) -
         "device is unauthorized after usbip-host bind; authorizing"
     );
     if use_usbguard_cli
-        && try_usbguard_allow(busid)
+        && crate::usbguard::try_allow_device(busid)
         && wait_until(Duration::from_millis(500), || is_authorized(sysfs, busid))
     {
         tracing::info!(busid, "device authorized via USBGuard");
@@ -315,69 +313,37 @@ fn is_authorized(sysfs: &Sysfs, busid: &str) -> bool {
     matches!(sysfs.find(busid), Ok(Some(dev)) if dev.authorized == Some(true))
 }
 
-fn try_usbguard_allow(busid: &str) -> bool {
-    let rule = format!("via-port \"{busid}\"");
-    let mut child = match Command::new("usbguard")
-        .args(["allow-device", &rule])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(err) => {
-            tracing::debug!(
-                busid,
-                error = %err,
-                "usbguard CLI is not available; using sysfs authorization"
-            );
-            return false;
-        }
+/// Restore kernel authorization for a device released back to its local
+/// drivers after a USBGuard port guard is removed.
+///
+/// This is a fallback for the case where removing the temporary rule succeeds
+/// but USBGuard's temporary `allow-device` does not update sysfs immediately.
+pub fn restore_local_authorization(sysfs: &Sysfs, busid: &str) -> Result<()> {
+    let _guard = export_lock();
+    if !is_safe_busid(busid) {
+        bail!("invalid busid {busid:?}");
+    }
+    let Some(dev) = sysfs.find(busid)? else {
+        return Ok(());
     };
-
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return true;
-                }
-                let mut stderr = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
-                tracing::debug!(
-                    busid,
-                    %status,
-                    stderr = %stderr.trim(),
-                    "usbguard allow-device failed; using sysfs authorization"
-                );
-                return false;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    tracing::warn!(
-                        busid,
-                        "usbguard allow-device timed out; using sysfs authorization"
-                    );
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                tracing::debug!(
-                    busid,
-                    error = %err,
-                    "cannot wait for usbguard allow-device; using sysfs authorization"
-                );
-                return false;
-            }
+    if dev.is_virtual()
+        || dev.driver.as_deref() == Some(USBIP_HOST_DRIVER)
+        || dev.authorized != Some(false)
+    {
+        return Ok(());
+    }
+    system::write_sysfs(&sysfs.device_dir(busid).join("authorized"), "1")
+        .with_context(|| format!("cannot restore local authorization for USB device {busid}"))?;
+    if !wait_until(Duration::from_secs(1), || is_authorized(sysfs, busid)) {
+        match sysfs.find(busid)? {
+            Some(_) => bail!(
+                "USB device {busid} is still unauthorized after restoring local authorization"
+            ),
+            None => return Ok(()),
         }
     }
+    tracing::debug!(busid, "local device authorization restored");
+    Ok(())
 }
 
 /// Unbind a device from `usbip-host` and let the USB core probe its normal
@@ -663,6 +629,22 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(tmp.path().join("bus/usb/devices/1-2/authorized")).unwrap(),
             "0\n"
+        );
+    }
+
+    #[test]
+    fn restores_local_authorization_after_guard_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = tmp.path().join("bus/usb/devices/1-2");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("idVendor"), "04e8\n").unwrap();
+        std::fs::write(dev.join("idProduct"), "6860\n").unwrap();
+        std::fs::write(dev.join("authorized"), "0\n").unwrap();
+        let sysfs = Sysfs::with_root(tmp.path());
+        restore_local_authorization(&sysfs, "1-2").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dev.join("authorized")).unwrap(),
+            "1\n"
         );
     }
 }

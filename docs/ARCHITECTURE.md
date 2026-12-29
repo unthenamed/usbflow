@@ -122,6 +122,31 @@ echo "$BUSID" > /sys/bus/usb/drivers/usbip-host/rebind  # reprobe usb_generic + 
 
 State `managed` membedakan device yang **dibind oleh usbflow** dari device yang sudah diexport admin. usbflow hanya meng-unbind device yang ia bind sendiri.
 
+### 4.1 USBGuard dinamis untuk ADB/MTP
+
+Android mereset gadget USB ketika host mengonfigurasi lalu melepas driver
+generik (misalnya saat `usbip-host` mengambil alih atau saat mode ADB+MTP
+berganti). Selama port aktif, `PortManager` bersama modul `usbguard.rs`
+mengelola aturan **temporary** USBGuard di posisi teratas rule set:
+
+```text
+block via-port "<busid>" label "usbflow"
+```
+
+Aturan hanya berlaku untuk busid port yang sedang di-enable dan membuat device
+baru tetap unauthorized sampai `usbip-host` bind. Setelah bind, `export::ensure_authorized` memanggil
+`usbguard allow-device via-port "<busid>"` (fallback sysfs `authorized=1` bila
+CLI/daemon tidak tersedia). Saat port dinonaktifkan/shutdown, aturan dihapus
+dan device diotorisasi lagi agar driver lokal bisa probe. Saat startup,
+reconcile membersihkan sisa aturan berlabel `usbflow` (mis. setelah crash) dan
+memasang ulang aturan untuk port yang tersimpan aktif. Bila `auto_authorize`
+false, semua aturan berlabel `usbflow` dibersihkan dan tidak ada aturan baru.
+Aturan ditambahkan dengan `append-rule --temporary`, sehingga usbflow tidak
+pernah mengubah aturan lain. Perlu dicatat, `usbguard remove-rule` menyimpan
+rule set aktif ke `rules.conf`; karena itu semua aturan usbflow berlabel
+`usbflow` dan leftover-nya dibersihkan saat startup. Akses ke CLI dibatasi
+timeout 1,5 detik dan hasil gagal tidak menghentikan export.
+
 ## 5. Client: attach ke `vhci-hcd`
 
 Status controller dibaca dari:

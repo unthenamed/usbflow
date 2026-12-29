@@ -75,8 +75,8 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub modprobe: bool,
 
-    /// Authorize a device after `usbip-host` binds it. Enables the USBGuard /
-    /// Android ADB handoff when the device was held unauthorized.
+    /// Dynamically manage USBGuard temporary port guards and authorize devices
+    /// after `usbip-host` binds them (USBGuard / Android ADB handoff).
     #[serde(default = "default_true")]
     pub auto_authorize: bool,
 

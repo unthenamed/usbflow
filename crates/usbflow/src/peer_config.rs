@@ -77,9 +77,12 @@ pub struct PeerConfig {
     #[serde(default = "default_true")]
     pub modprobe: bool,
 
-    /// Authorize a device after `usbip-host` binds it. Keep this on when
-    /// USBGuard holds ADB-capable phones unauthorized; turn it off to leave
-    /// kernel authorization untouched.
+    /// Dynamically manage USBGuard authorization for exported ports: install a
+    /// temporary `block via-port "<busid>"` guard while a port is enabled,
+    /// authorize the device after `usbip-host` binds it, and clean the guard up
+    /// when the port is disabled. This keeps ADB/MTP mode switches from
+    /// resetting the gadget. Turn off to leave USBGuard and kernel
+    /// authorization untouched.
     #[serde(default = "default_true")]
     pub auto_authorize: bool,
 

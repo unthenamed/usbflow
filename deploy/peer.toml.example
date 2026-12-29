@@ -52,8 +52,11 @@ session_poll_secs = 2
 
 modprobe = true
 
-# Authorize a device after usbip-host binds it. Keep on for USBGuard/Android
-# ADB handoff; turn off to leave kernel authorization untouched.
+# Dynamically manage USBGuard while ports are enabled: add a temporary
+# `block via-port "<busid>"` guard so generic drivers never configure an
+# Android gadget, authorize it after usbip-host binds, and remove the guard
+# when the port is disabled. Falls back to sysfs if USBGuard is unavailable.
+# Turn off to leave USBGuard and kernel authorization untouched.
 auto_authorize = true
 
 # error | warn | info | debug | trace

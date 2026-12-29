@@ -25,6 +25,7 @@ pub mod sysfs;
 pub mod system;
 pub mod tui;
 pub mod uevent;
+pub mod usbguard;
 pub mod vhci;
 pub mod web;
 

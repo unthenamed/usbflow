@@ -46,7 +46,9 @@ pub struct NodeConfig {
     #[serde(default = "default_true")]
     pub modprobe: bool,
 
-    /// Authorize devices after `usbip-host` binds them (USBGuard/ADB handoff).
+    /// Dynamically guard enabled ports in USBGuard and authorize devices after
+    /// `usbip-host` binds them (ADB/MTP handoff). Falls back to sysfs if the
+    /// USBGuard CLI/daemon is unavailable.
     #[serde(default = "default_true")]
     pub auto_authorize: bool,
 
