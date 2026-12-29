@@ -7,7 +7,7 @@
   ![Rust](https://img.shields.io/badge/Rust-1.75%2B-818CF8?style=flat-square&logo=rust&logoColor=white)
   ![Linux](https://img.shields.io/badge/Linux-usbip--host%20%2B%20vhci--hcd-0EA5E9?style=flat-square&logo=linux&logoColor=white)
   ![USB/IP](https://img.shields.io/badge/USB%2FIP-v1.1.1-C084FC?style=flat-square)
-  ![Tests](https://img.shields.io/badge/tests-77%20passing-22C55E?style=flat-square)
+  ![Tests](https://img.shields.io/badge/tests-81%20passing-22C55E?style=flat-square)
 
   <h3>Forward USB device antar mesin Linux secara realtime — seolah dicolok langsung.</h3>
 
@@ -41,7 +41,7 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 - **Semua pengaturan tersedia di TUI.** Tekan `s` di layar **Atur** (`4`) untuk validasi dan menyimpan perubahan secara atomik dengan mode `0600`. Jika config belum ada, `usbflow tui` langsung membuka layar Atur.
 - **Multi-device dan multi-peer.** Satu peer dapat mengirim banyak port fisik sekaligus dan menerima banyak port dari banyak peer. Handshake jaringan berjalan paralel per port; hanya langkah attach lokal yang diserialkan.
 - **Tahan replug dan mode switch.** Port tetap di-*arm* di `usbip-host/match_busid` walaupun sedang kosong. Saat device dicabut, di-replug, atau berganti mode, port tetap milik usbflow dan device baru langsung diekspor ulang.
-- **USBGuard dinamis.** Jika `auto_authorize` aktif dan USBGuard berjalan, usbflow memasang aturan sementara `block via-port "<busid>" label "usbflow"` untuk setiap port aktif, lalu mengotorisasi device setelah `usbip-host` bind. Aturan dihapus saat port dinonaktifkan/shutdown dan sisa aturan dibersihkan saat start; usbflow tidak menambah kebijakan permanen dan tidak menyentuh aturan lain.
+- **USBGuard dinamis + manajemen penuh.** Jika `auto_authorize` aktif dan USBGuard berjalan, usbflow memasang aturan sementara `block via-port "<busid>" label "usbflow"` untuk setiap port aktif, lalu mengotorisasi device setelah `usbip-host` bind. Aturan dihapus saat port dinonaktifkan/shutdown dan sisa aturan dibersihkan saat start. Dashboard dan TUI juga bisa melihat device/aturan/parameter USBGuard serta menjalankan allow/block/reject, tambah/hapus aturan, dan ubah parameter tanpa menghentikan perlindungan port otomatis.
 - **Simetris tanpa saling kunci.** Peer menolak koneksi kontrol yang membawa `peer_id`-nya sendiri, jadi salah konfigurasi endpoint diri tidak akan membuat device ter-attach balik ke mesin asal. Untuk saling kirim, daftarkan endpoint port bersama satu sama lain di `peers`; peer yang hanya menerima cukup tidak mengisi `peers`, dan peer yang hanya mengirim cukup tidak perlu didaftarkan di peer lain.
 
 ## Fitur
@@ -51,8 +51,8 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 | **Peer dua arah** | Setiap instance bisa mengirim port lokal dan menerima port remote sekaligus. |
 | **USB/IP v1.1.1** | Wire-compatible dengan `usbip` Linux; socket diserahkan ke kernel `usbip-host` + `vhci-hcd`. |
 | **Ekspor per port fisik** | Pre-arm `match_busid`, auto-klaim saat device muncul, tetap siap saat replug, driver asli dipulihkan saat port dinonaktifkan. |
-| **Konfigurasi dari TUI** | Semua field `peer.toml` dapat diubah dan disimpan dari terminal dengan validasi sebelum menulis file. TUI juga menampilkan status serta mengontrol service `usbflow-peer` dan `usbguard`. |
-| **Dashboard gabungan** | Halaman Kirim dan Terima dalam satu endpoint HTTP, dengan API `/send/api/...` dan `/receive/api/...`. |
+| **Konfigurasi dari TUI** | Semua field `peer.toml` dapat diubah dan disimpan dari terminal dengan validasi sebelum menulis file. TUI juga menampilkan status serta mengontrol service `usbflow-peer`, `usbguard`, dan kebijakan USBGuard (device, aturan, parameter). |
+| **Dashboard gabungan** | Halaman Kirim dan Terima dalam satu endpoint HTTP, dengan API `/send/api/...` dan `/receive/api/...`, termasuk panel manajemen USBGuard penuh. |
 | **Protokol kontrol** | Newline-delimited JSON di atas TCP pada port bersama yang sama dengan USB/IP dan HTTP, push state agar reattach tidak menunggu polling. |
 | **Deteksi cepat** | Uevent netlink dengan polling fallback, ditambah deteksi vhci mati dan attach ulang otomatis setelah peer restart atau sesi USB/IP putus. |
 | **Persistent state** | `local.json` dan `remote.json` di `state_dir`. |
@@ -74,7 +74,7 @@ Satu proses `usbflow` menjalankan kedua sisi sekaligus:
 | Root (`sudo`) | Wajib | Menulis sysfs, bind `usbip-host`, attach `vhci-hcd`, dan mengelola service. |
 | `git`, `make`, linker C, Rust 1.75+ (`rustc` + `cargo`) | Wajib jika build dari source | Linker C: `build-essential` (Debian/Ubuntu) atau `gcc` (Fedora). |
 | systemd | Disarankan | Untuk service `usbflow-peer`; menjalankan di foreground tetap bisa tanpa systemd. |
-| `usbguard` | Opsional | Untuk mengekspor HP Android dengan ADB/USB debugging di mesin pengirim; usbflow mengelola aturan port sementara secara dinamis saat service aktif. Lihat [Android ADB](#android-adb-usb-debugging). |
+| `usbguard` | Opsional | Untuk mengekspor HP Android dengan ADB/USB debugging dan mengelola kebijakan USB device/port dari usbflow; aturan port sementara dikelola dinamis saat service aktif. Lihat [Android ADB](#android-adb-usb-debugging). |
 | WireGuard (`wg`) / Tailscale | Wajib bila lewat jaringan tidak tepercaya | Enkripsi transport. USB/IP dan kontrol tidak punya autentikasi bawaan serta data USB plaintext; jangan lewat internet tanpa VPN. |
 
 Cek dan muat modul di **kedua mesin**:
@@ -214,7 +214,8 @@ sudo usbflow tui
    - `Auto-approve`, `Auto-attach`, `Offline grace`, `Retry`, `Handshake timeout`, `Max sessions`, `Poll sesi`, `Modprobe`, `Auto-authorize (USBGuard)`, `Log level`
 3. Tekan `s` untuk validasi dan menyimpan ke `peer.toml` (mode `0600`). Untuk config default `/etc/usbflow/peer.toml`, TUI otomatis meng-*enable* lalu start/restart service `usbflow-peer` sehingga perubahan langsung berlaku. Jika config belum valid, config tetap tersimpan tetapi daemon tidak dijalankan dan errornya ditampilkan di TUI.
 4. Layar **Sistem** (`3`) menampilkan status dan kontrol `usbflow-peer` serta `usbguard`: `Space`/`Enter` aktif/nonaktif, `e` enable/disable saat boot, `p` restart. Kontrol `usbflow-peer` hanya untuk config default `/etc/usbflow/peer.toml`; simpan perubahan dengan `s` lebih dulu.
-5. Keluar dengan `q`.
+5. Layar **USBGuard** (`5`) menjalankan allow/block/reject device, tambah/hapus aturan, dan ubah parameter `ImplicitPolicyTarget`/`InsertedDevicePolicy`; tekan `p` untuk beralih antara aksi sementara (default) dan permanen (`rules.conf`).
+6. Keluar dengan `q`.
 
 Contoh config untuk laptop (`10.8.0.3`) yang bertukar port dua arah dengan VPS (`10.8.0.1`):
 
@@ -256,6 +257,7 @@ Di dashboard atau TUI:
 
 - **Kirim** — aktifkan port fisik lokal yang ingin diekspor dan tambahkan endpoint port bersama peer tujuan.
 - **Terima** — peer yang mendial masuk akan muncul; setujui (atau biarkan `auto_approve = true`), lalu aktifkan port yang ingin di-attach. Port aktif di peer pengirim langsung muncul otomatis.
+- **USBGuard** — panel di dashboard dan layar `5` di TUI menampilkan device USB, aturan, serta parameter daemon. Perubahan bersifat runtime secara default; centang/aktifkan mode permanen untuk menulis device rule atau aturan baru ke `rules.conf`. Aturan sementara milik usbflow tetap berlabel `usbflow` dan direkonsiliasi otomatis.
 
 ---
 
@@ -273,7 +275,7 @@ Semua perintah menerima `--config <path>` (default `/etc/usbflow/peer.toml`, env
 
 ## TUI
 
-`usbflow tui` adalah **client HTTP** ke dashboard peer (`/send/api/...` dan `/receive/api/...`) sekaligus editor config lokal. Tampilannya ringkas dalam empat layar — **Kirim**, **Terima**, **Sistem**, dan **Atur** — dengan strip status untuk kirim, terima, `service`, dan `usbguard`. Untuk config default `/etc/usbflow/peer.toml`, TUI juga mengontrol service systemd `usbflow-peer` dan `usbguard`; TUI sendiri tidak menulis sysfs secara langsung.
+`usbflow tui` adalah **client HTTP** ke dashboard peer (`/send/api/...` dan `/receive/api/...`) sekaligus editor config lokal. Tampilannya ringkas dalam lima layar — **Kirim**, **Terima**, **Sistem**, **Atur**, dan **USBGuard** — dengan strip status untuk kirim, terima, `service`, dan `usbguard`. Untuk config default `/etc/usbflow/peer.toml`, TUI juga mengontrol service systemd `usbflow-peer` dan `usbguard`; TUI sendiri tidak menulis sysfs maupun `rules.conf` secara langsung (semua aksi USBGuard lewat CLI/API daemon).
 
 ```bash
 sudo usbflow tui                         # config default /etc/usbflow/peer.toml
@@ -285,18 +287,22 @@ usbflow tui --refresh-ms 300
 
 | Layar / panel | Tombol | Aksi |
 | :--- | :--- | :--- |
-| Global | `1` / `2` / `3` / `4` | Pindah layar Kirim / Terima / Sistem / Atur |
+| Global | `1` / `2` / `3` / `4` / `5` | Pindah layar Kirim / Terima / Sistem / Atur / USBGuard |
 | Global | `s` | Validasi dan simpan setelan ke file config; untuk config default otomatis enable + start/restart `usbflow-peer` |
 | Sistem | `↑` `↓` / `j` `k` | Pilih `usbflow-peer` atau `usbguard` |
 | Sistem | `Space` / `Enter` | Aktifkan atau hentikan unit terpilih |
 | Sistem | `e` | Enable/disable unit terpilih saat boot |
 | Sistem | `p` | Restart unit terpilih |
-| Global | `Tab` / `Shift-Tab` | Pindah fokus panel (Kirim/Terima) atau kartu unit (Sistem) |
+| Global | `Tab` / `Shift-Tab` | Pindah fokus panel (Kirim/Terima), kartu unit (Sistem), atau panel Perangkat/Aturan/Parameter (USBGuard) |
 | Global | `↑` `↓` atau `j` `k` | Pindah pilihan |
 | Global | `r` | Segarkan sekarang (polling latar juga berjalan) |
 | Global | `?` | Bantuan; `q` / `Ctrl-C` keluar |
 | Atur | `Enter` / `Space` | Ubah setelan atau toggle on/off |
 | Atur | `↑` `↓` / `j` `k` | Pindah baris setelan |
+| USBGuard | `p` | Beralih mode aksi sementara (default) / permanen (`rules.conf`) |
+| USBGuard · Perangkat | `a` / `b` / `x` | Allow / block / reject device terpilih |
+| USBGuard · Aturan | `a` / `d` | Tambah aturan baru / hapus aturan terpilih |
+| USBGuard · Parameter | `Enter` / `Space` | Ganti nilai parameter terpilih |
 | Kirim · Port USB | `Space` / `Enter` | Aktif/nonaktifkan ekspor port fisik |
 | Kirim · Peer tujuan | `a` / `d` | Tambah endpoint peer tujuan / hapus endpoint terpilih |
 | Terima · Peer | `a` / `x` | Setujui / tolak peer |
@@ -304,7 +310,7 @@ usbflow tui --refresh-ms 300
 | Terima · Peer | `d` | Detach semua device milik peer |
 | Terima · Port | `Space` / `Enter` | Aktif/nonaktifkan auto-attach port |
 
-Strip status di bawah tab menampilkan status `online`/`offline` kirim dan terima serta state `service` dan `usbguard` (termasuk `tidak terpasang`). Tab `4 Atur●` berarti ada perubahan config yang belum disimpan. Layar Sistem menampilkan status aktif dan enabled tiap unit; jika `usbguard` belum terpasang, kontrolnya menampilkan pesan jelas. Jika salah satu endpoint tidak dapat dihubungi, layar itu menampilkan error dan terus mencoba ulang; layar Atur tetap bisa dipakai.
+Strip status di bawah tab menampilkan status `online`/`offline` kirim dan terima serta state `service` dan `usbguard` (termasuk `tidak terpasang`). Tab `4 Atur●` berarti ada perubahan config yang belum disimpan. Layar Sistem menampilkan status aktif dan enabled tiap unit; jika `usbguard` belum terpasang, kontrolnya menampilkan pesan jelas. Layar USBGuard menampilkan device, aturan, dan parameter dari daemon yang sama dengan aturan port sementara usbflow; bila CLI/daemon USBGuard tidak tersedia, layar menampilkan error yang jelas dan usbflow tetap berjalan dengan fallback otorisasi sysfs. Jika salah satu endpoint tidak dapat dihubungi, layar itu menampilkan error dan terus mencoba ulang; layar Atur tetap bisa dipakai.
 
 ## Perilaku yang perlu diketahui
 
@@ -413,6 +419,25 @@ Pilihan solusi:
   CLI/daemon USBGuard tidak tersedia, usbflow fallback menulis `authorized=1`
   ke sysfs lalu memverifikasinya.
 
+  Pengelolaan penuh USBGuard tersedia di dashboard bagian **USBGuard** dan
+  layar TUI **USBGuard** (`5`):
+
+  - daftar device (`list-devices`) dengan tombol allow/block/reject, runtime
+    atau `--permanent` untuk menulis rule device ke `rules.conf`;
+  - daftar aturan (`list-rules`), tambah aturan (`append-rule`, temporary atau
+    permanen, opsional setelah rule id tertentu), dan hapus aturan
+    (`remove-rule`);
+  - baca/ubah parameter daemon `ImplicitPolicyTarget` dan
+    `InsertedDevicePolicy`.
+
+  API HTTP-nya tersedia di `/send/api/usbguard` (alias `/api/usbguard` di root
+  peer, dan `/api/usbguard` langsung pada node): `GET /api/usbguard`,
+  `POST /api/usbguard/devices`, `POST /api/usbguard/rules`, dan
+  `POST /api/usbguard/parameters`. Semua input
+  divalidasi sebelum memanggil CLI; bila USBGuard tidak tersedia, snapshot
+  mengembalikan `available: false` dan mutasi mengembalikan error 400 tanpa
+  crash.
+
   ```bash
   sudo apt install usbguard   # Fedora: sudo dnf install usbguard
   sudo systemctl enable --now usbguard
@@ -485,9 +510,9 @@ usbflow/
 │       │   ├── sysfs.rs         # enumerasi USB dari sysfs
 │       │   ├── vhci.rs          # parser status + attach/detach vhci
 │       │   ├── export.rs        # bind/unbind usbip-host, restore driver
-│       │   ├── usbguard.rs      # aturan port sementara USBGuard dinamis
+│       │   ├── usbguard.rs      # aturan port sementara + manajemen USBGuard
 │       │   └── bin/usbflow.rs   # CLI: daemon default, tui, check, ports
-│       ├── web/peer.html        # dashboard gabungan Kirim/Terima
+│       ├── web/peer.html        # dashboard gabungan Kirim/Terima + USBGuard
 │       └── tests/handshake.rs   # integrasi TCP
 ├── deploy/
 │   ├── peer.toml.example

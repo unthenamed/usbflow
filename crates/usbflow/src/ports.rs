@@ -24,7 +24,7 @@ use crate::daemon_state::{load_or_default, now_millis, save, NodeState};
 use crate::export;
 use crate::sysfs::{is_safe_busid, LocalDevice, Sysfs, USBIP_HOST_DRIVER};
 use crate::system;
-use crate::usbguard::UsbGuard;
+use crate::usbguard::{DeviceTarget, UsbGuard, UsbguardSnapshot};
 
 const BIND_RETRY: Duration = Duration::from_millis(500);
 
@@ -55,6 +55,7 @@ pub struct PortManager {
     modprobe: bool,
     auto_authorize: bool,
     usbguard: UsbGuard,
+    usbguard_blocked: Mutex<BTreeSet<String>>,
     ops: Mutex<()>,
     inner: Mutex<Inner>,
     version: AtomicU64,
@@ -85,6 +86,7 @@ impl PortManager {
             modprobe,
             auto_authorize,
             usbguard,
+            usbguard_blocked: Mutex::new(BTreeSet::new()),
             ops: Mutex::new(()),
             inner: Mutex::new(Inner {
                 state,
@@ -99,6 +101,53 @@ impl PortManager {
 
     pub fn sysfs(&self) -> &Sysfs {
         &self.sysfs
+    }
+
+    pub fn usbguard(&self) -> &UsbGuard {
+        &self.usbguard
+    }
+
+    pub fn usbguard_snapshot(&self) -> UsbguardSnapshot {
+        self.usbguard.snapshot(self.auto_authorize)
+    }
+
+    /// Apply a runtime device policy and remember manual blocks so the export
+    /// loop does not immediately re-authorize a device the user blocked.
+    pub fn usbguard_apply_device(&self, id: u32, target: &str, permanent: bool) -> Result<()> {
+        let action = DeviceTarget::parse(target)?;
+        let busid = self.usbguard.device_busid(id)?;
+        self.usbguard.apply_device(id, target, permanent)?;
+        let mut blocked = self
+            .usbguard_blocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match action {
+            DeviceTarget::Allow => {
+                if let Some(busid) = busid {
+                    blocked.remove(&busid);
+                }
+            }
+            DeviceTarget::Block | DeviceTarget::Reject => {
+                if let Some(busid) = busid {
+                    blocked.insert(busid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_usbguard_blocked(&self, busid: &str) -> bool {
+        self.usbguard_blocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(busid)
+    }
+
+    fn clear_usbguard_block(&self, busid: &str) {
+        self.usbguard_blocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(busid);
     }
 
     pub fn version(&self) -> u64 {
@@ -250,6 +299,7 @@ impl PortManager {
             bail!("the node is shutting down");
         }
         if enabled {
+            self.clear_usbguard_block(busid);
             if let Err(err) = self.enable_locked(busid) {
                 self.usbguard.release_port(busid);
                 if self.auto_authorize {
@@ -275,6 +325,7 @@ impl PortManager {
             }
             self.save()?;
             self.disable_locked(busid)?;
+            self.clear_usbguard_block(busid);
             tracing::info!(busid, "USB port disabled");
         }
         self.bump();
@@ -446,6 +497,30 @@ impl PortManager {
             }
             if dev.device.b_device_class == 0x09 {
                 self.set_error(&busid, "hub (select a downstream port)".into());
+                continue;
+            }
+            if self.is_usbguard_blocked(&busid) {
+                if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
+                    match export::unbind(&self.sysfs, &busid, None) {
+                        Ok(driver) => {
+                            tracing::info!(
+                                %busid,
+                                driver = ?driver,
+                                "released device from usbip-host because USBGuard blocked it"
+                            );
+                            self.bump();
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                %busid,
+                                error = %err,
+                                "cannot release manually blocked device from usbip-host"
+                            );
+                        }
+                    }
+                }
+                self.clear_error(&busid);
+                self.reset_claim_failures(&busid);
                 continue;
             }
             if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {

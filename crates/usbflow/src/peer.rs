@@ -225,6 +225,7 @@ impl PeerDaemon {
                 "local": self.node.view_value(),
                 "remote": self.client.view_value(),
             })),
+            _ if is_usbguard_api_path(&req.path) => self.route_node(&req.path, req),
             _ => {
                 if let Some(rest) = strip_role_prefix(&req.path, "send") {
                     return self.route_node(&rest, req);
@@ -267,6 +268,10 @@ fn peek_protocol(stream: &TcpStream) -> Result<Option<Protocol>> {
     Ok(classify_first_byte(first[0]))
 }
 
+fn is_usbguard_api_path(path: &str) -> bool {
+    path == "/api/usbguard" || path.starts_with("/api/usbguard/")
+}
+
 fn strip_role_prefix(path: &str, role: &str) -> Option<String> {
     let prefix = format!("/{role}");
     let rest = path.strip_prefix(&prefix)?;
@@ -295,6 +300,9 @@ mod tests {
         );
         assert_eq!(strip_role_prefix("/sender/api/state", "send"), None);
         assert_eq!(strip_role_prefix("/send", "send").as_deref(), Some("/"));
+        assert!(is_usbguard_api_path("/api/usbguard"));
+        assert!(is_usbguard_api_path("/api/usbguard/devices"));
+        assert!(!is_usbguard_api_path("/api/usbguardx"));
     }
 
     #[test]
