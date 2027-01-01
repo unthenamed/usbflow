@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::client::Endpoint;
 use crate::control::{ClientMsg, JsonStream, NodeMsg, PortState};
 use crate::daemon_state::now_millis;
+use crate::guard::GuardStatus;
 use crate::node_config::NodeConfig;
 use crate::ports::PortManager;
 use crate::server::{DeviceFilter, Server};
@@ -73,6 +74,7 @@ struct NodeView {
     node: NodeMeta,
     ports: Vec<PortState>,
     clients: Vec<ClientView>,
+    guard: GuardStatus,
 }
 
 pub struct NodeDaemon {
@@ -116,7 +118,6 @@ impl NodeDaemon {
             Sysfs::new(),
             cfg.state_file.clone(),
             cfg.modprobe,
-            cfg.auto_authorize,
         )?);
         ports.apply_config_clients(cfg.clients.clone())?;
         let filter_ports = Arc::clone(&ports);
@@ -434,6 +435,7 @@ impl NodeDaemon {
 
     fn view(&self) -> NodeView {
         let ports = self.ports.ui_snapshot();
+        let guard = self.ports.guard_status();
         let statuses = self.link_status.lock().unwrap_or_else(|e| e.into_inner());
         let clients = self
             .ports
@@ -459,6 +461,7 @@ impl NodeDaemon {
             },
             ports,
             clients,
+            guard,
         }
     }
 
@@ -466,97 +469,6 @@ impl NodeDaemon {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/") => Response::html(include_str!("../web/node.html")),
             ("GET", "/api/state") => Response::json(&self.view()),
-            ("GET", "/api/usbguard") => Response::json(&self.ports.usbguard_snapshot()),
-            ("POST", "/api/usbguard/devices") => {
-                #[derive(Deserialize)]
-                struct Body {
-                    id: u32,
-                    target: String,
-                    #[serde(default)]
-                    permanent: bool,
-                }
-                match req.json::<Body>() {
-                    Ok(body) => match self.ports.usbguard_apply_device(
-                        body.id,
-                        &body.target,
-                        body.permanent,
-                    ) {
-                        Ok(()) => {
-                            self.ports.sync();
-                            self.version.fetch_add(1, Ordering::Relaxed);
-                            Response::json(&serde_json::json!({
-                                "ok": true,
-                                "id": body.id,
-                                "target": body.target,
-                                "permanent": body.permanent,
-                            }))
-                        }
-                        Err(err) => Response::error(400, format!("{err:#}")),
-                    },
-                    Err(err) => Response::error(400, format!("{err:#}")),
-                }
-            }
-            ("POST", "/api/usbguard/rules") => {
-                #[derive(Deserialize)]
-                struct Body {
-                    action: String,
-                    #[serde(default)]
-                    id: Option<u32>,
-                    #[serde(default)]
-                    rule: Option<String>,
-                    #[serde(default)]
-                    after: Option<u32>,
-                    #[serde(default)]
-                    temporary: bool,
-                }
-                match req.json::<Body>() {
-                    Ok(body) => match body.action.as_str() {
-                        "append" => {
-                            let Some(rule) = body.rule else {
-                                return Response::error(400, "missing rule");
-                            };
-                            match self.ports.usbguard().append_rule(
-                                &rule,
-                                body.after,
-                                body.temporary,
-                            ) {
-                                Ok(id) => Response::json(&serde_json::json!({
-                                    "ok": true,
-                                    "id": id,
-                                })),
-                                Err(err) => Response::error(400, format!("{err:#}")),
-                            }
-                        }
-                        "remove" => {
-                            let Some(id) = body.id else {
-                                return Response::error(400, "missing rule id");
-                            };
-                            match self.ports.usbguard().remove_rule(id) {
-                                Ok(()) => Response::json(&serde_json::json!({ "ok": true })),
-                                Err(err) => Response::error(400, format!("{err:#}")),
-                            }
-                        }
-                        _ => Response::error(400, "unknown rule action"),
-                    },
-                    Err(err) => Response::error(400, format!("{err:#}")),
-                }
-            }
-            ("POST", "/api/usbguard/parameters") => {
-                #[derive(Deserialize)]
-                struct Body {
-                    name: String,
-                    value: String,
-                }
-                match req.json::<Body>() {
-                    Ok(body) => {
-                        match self.ports.usbguard().set_parameter(&body.name, &body.value) {
-                            Ok(()) => Response::json(&serde_json::json!({ "ok": true })),
-                            Err(err) => Response::error(400, format!("{err:#}")),
-                        }
-                    }
-                    Err(err) => Response::error(400, format!("{err:#}")),
-                }
-            }
             ("POST", "/api/ports") => {
                 #[derive(Deserialize)]
                 struct Body {

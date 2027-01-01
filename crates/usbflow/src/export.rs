@@ -7,7 +7,7 @@
 //!   echo "<busid>" > /sys/bus/usb/drivers/<current>/unbind
 //!   echo "add <busid>" > /sys/bus/usb/drivers/usbip-host/match_busid
 //!   echo "<busid>" > /sys/bus/usb/drivers/usbip-host/bind
-//!   authorize the device after usbip-host owns it (USBGuard workaround)
+//!   authorize the device after usbip-host owns it
 //!
 //! unbind:
 //!   echo "-1" > <device>/usbip_sockfd        (stop an active session)
@@ -102,14 +102,9 @@ pub fn is_armed(sysfs: &Sysfs, busid: &str) -> bool {
 
 /// Bind `busid` to `usbip-host`, unbinding its current driver first.
 ///
-/// When `auto_authorize` is enabled, an unauthorized device is authorized only
-/// after `usbip-host` owns it, so the generic USB driver never configures it.
-pub fn bind(
-    sysfs: &Sysfs,
-    busid: &str,
-    allow_modprobe: bool,
-    auto_authorize: bool,
-) -> Result<BindInfo> {
+/// An unauthorized device is authorized only after `usbip-host` owns it, so
+/// the generic USB driver never configures it before the handoff.
+pub fn bind(sysfs: &Sysfs, busid: &str, allow_modprobe: bool) -> Result<BindInfo> {
     let _guard = export_lock();
     if !is_safe_busid(busid) {
         bail!("invalid busid {busid:?}");
@@ -125,10 +120,8 @@ pub fn bind(
         bail!("refusing to export the hub {busid}");
     }
     if dev.driver.as_deref() == Some(USBIP_HOST_DRIVER) {
-        if auto_authorize {
-            ensure_authorized_locked(sysfs, busid)
-                .with_context(|| format!("cannot authorize {busid} after binding usbip-host"))?;
-        }
+        ensure_authorized_locked(sysfs, busid)
+            .with_context(|| format!("cannot authorize {busid} after binding usbip-host"))?;
         return Ok(BindInfo {
             busid: busid.to_string(),
             original_driver: None,
@@ -235,12 +228,10 @@ pub fn bind(
         );
     }
 
-    if auto_authorize {
-        if let Err(err) = ensure_authorized_locked(sysfs, busid) {
-            force_release(sysfs, busid);
-            return Err(err)
-                .with_context(|| format!("cannot authorize {busid} after binding usbip-host"));
-        }
+    if let Err(err) = ensure_authorized_locked(sysfs, busid) {
+        force_release(sysfs, busid);
+        return Err(err)
+            .with_context(|| format!("cannot authorize {busid} after binding usbip-host"));
     }
 
     tracing::info!(busid, previous_driver = ?original_driver, "device exported");
@@ -252,23 +243,12 @@ pub fn bind(
 }
 
 /// Authorize a device that is already owned by `usbip-host`.
-///
-/// USBGuard can keep ADB-capable Android devices unauthorized so the generic
-/// USB driver never configures them before the handoff. Once `usbip-host`
-/// owns the device, USBGuard (or the kernel `authorized` attribute) must allow
-/// it or the remote side sees an unusable device. If the USBGuard CLI is
-/// present, prefer it so the daemon's policy state matches; otherwise fall
-/// back to writing sysfs `authorized=1`.
 pub fn ensure_authorized(sysfs: &Sysfs, busid: &str) -> Result<()> {
     let _guard = export_lock();
     ensure_authorized_locked(sysfs, busid)
 }
 
 fn ensure_authorized_locked(sysfs: &Sysfs, busid: &str) -> Result<()> {
-    ensure_authorized_inner(sysfs, busid, true)
-}
-
-fn ensure_authorized_inner(sysfs: &Sysfs, busid: &str, use_usbguard_cli: bool) -> Result<()> {
     if !is_safe_busid(busid) {
         bail!("invalid busid {busid:?}");
     }
@@ -286,22 +266,12 @@ fn ensure_authorized_inner(sysfs: &Sysfs, busid: &str, use_usbguard_cli: bool) -
         busid,
         "device is unauthorized after usbip-host bind; authorizing"
     );
-    if use_usbguard_cli
-        && crate::usbguard::try_allow_device(busid)
-        && wait_until(Duration::from_millis(500), || is_authorized(sysfs, busid))
-    {
-        tracing::info!(busid, "device authorized via USBGuard");
-        return Ok(());
-    }
-
-    system::write_sysfs(&sysfs.device_dir(busid).join("authorized"), "1")
+    sysfs
+        .write_device_authorized(busid, true)
         .with_context(|| format!("cannot write authorized=1 for USB device {busid}"))?;
     if !wait_until(Duration::from_secs(2), || is_authorized(sysfs, busid)) {
         match sysfs.find(busid)? {
-            Some(_) => bail!(
-                "USB device {busid} is still unauthorized after writing authorized=1 \
-                 (check USBGuard policy)"
-            ),
+            Some(_) => bail!("USB device {busid} is still unauthorized after writing authorized=1"),
             None => bail!("USB device {busid} disappeared while being authorized"),
         }
     }
@@ -313,11 +283,7 @@ fn is_authorized(sysfs: &Sysfs, busid: &str) -> bool {
     matches!(sysfs.find(busid), Ok(Some(dev)) if dev.authorized == Some(true))
 }
 
-/// Restore kernel authorization for a device released back to its local
-/// drivers after a USBGuard port guard is removed.
-///
-/// This is a fallback for the case where removing the temporary rule succeeds
-/// but USBGuard's temporary `allow-device` does not update sysfs immediately.
+/// Restore kernel authorization for a device released back to local drivers.
 pub fn restore_local_authorization(sysfs: &Sysfs, busid: &str) -> Result<()> {
     let _guard = export_lock();
     if !is_safe_busid(busid) {
@@ -332,7 +298,8 @@ pub fn restore_local_authorization(sysfs: &Sysfs, busid: &str) -> Result<()> {
     {
         return Ok(());
     }
-    system::write_sysfs(&sysfs.device_dir(busid).join("authorized"), "1")
+    sysfs
+        .write_device_authorized(busid, true)
         .with_context(|| format!("cannot restore local authorization for USB device {busid}"))?;
     if !wait_until(Duration::from_secs(1), || is_authorized(sysfs, busid)) {
         match sysfs.find(busid)? {
@@ -531,7 +498,7 @@ mod tests {
         std::fs::write(dev.join("idVendor"), "0627\n").unwrap();
         std::fs::write(dev.join("idProduct"), "0001\n").unwrap();
         let sysfs = Sysfs::with_root(&root);
-        let err = bind(&sysfs, "3-1", false, true).unwrap_err();
+        let err = bind(&sysfs, "3-1", false).unwrap_err();
         assert!(format!("{err:#}").contains("virtual"));
     }
 
@@ -586,7 +553,7 @@ mod tests {
     fn authorizes_unauthorized_device_after_bind() {
         let tmp = tempfile::tempdir().unwrap();
         let sysfs = fake_bound_device(tmp.path(), Some("0\n"));
-        ensure_authorized_inner(&sysfs, "1-2", false).unwrap();
+        ensure_authorized_locked(&sysfs, "1-2").unwrap();
         let value =
             std::fs::read_to_string(tmp.path().join("bus/usb/devices/1-2/authorized")).unwrap();
         assert_eq!(value.trim(), "1");
@@ -601,7 +568,7 @@ mod tests {
         std::fs::write(dev.join("idProduct"), "6860\n").unwrap();
         std::fs::write(dev.join("authorized"), "0\n").unwrap();
         let sysfs = Sysfs::with_root(tmp.path());
-        let err = ensure_authorized_inner(&sysfs, "1-2", false).unwrap_err();
+        let err = ensure_authorized_locked(&sysfs, "1-2").unwrap_err();
         assert!(format!("{err:#}").contains("not bound to usbip-host"));
         assert_eq!(
             std::fs::read_to_string(dev.join("authorized")).unwrap(),
@@ -613,7 +580,7 @@ mod tests {
     fn already_authorized_device_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap();
         let sysfs = fake_bound_device(tmp.path(), Some("1\n"));
-        ensure_authorized_inner(&sysfs, "1-2", false).unwrap();
+        ensure_authorized_locked(&sysfs, "1-2").unwrap();
         assert_eq!(
             std::fs::read_to_string(tmp.path().join("bus/usb/devices/1-2/authorized")).unwrap(),
             "1\n"
@@ -621,14 +588,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_authorize_can_be_disabled() {
+    fn already_bound_device_is_authorized() {
         let tmp = tempfile::tempdir().unwrap();
         let sysfs = fake_bound_device(tmp.path(), Some("0\n"));
-        let info = bind(&sysfs, "1-2", false, false).unwrap();
+        let info = bind(&sysfs, "1-2", false).unwrap();
         assert!(info.already_bound);
         assert_eq!(
             std::fs::read_to_string(tmp.path().join("bus/usb/devices/1-2/authorized")).unwrap(),
-            "0\n"
+            "1\n"
         );
     }
 

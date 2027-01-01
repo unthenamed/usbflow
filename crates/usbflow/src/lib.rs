@@ -13,6 +13,7 @@ pub mod control;
 pub mod daemon_state;
 pub mod doctor;
 pub mod export;
+pub mod guard;
 pub mod node;
 pub mod node_config;
 pub mod patterns;
@@ -25,7 +26,6 @@ pub mod sysfs;
 pub mod system;
 pub mod tui;
 pub mod uevent;
-pub mod usbguard;
 pub mod vhci;
 pub mod web;
 

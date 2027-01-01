@@ -14,8 +14,6 @@ use crate::client::Endpoint;
 use crate::config::{parse_toml, Config, DEFAULT_PORT};
 use crate::system;
 
-pub const DEFAULT_NODE_CONFIG: &str = "/etc/usbflow/node.toml";
-
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
@@ -46,12 +44,6 @@ pub struct NodeConfig {
     #[serde(default = "default_true")]
     pub modprobe: bool,
 
-    /// Dynamically guard enabled ports in USBGuard and authorize devices after
-    /// `usbip-host` binds them (ADB/MTP handoff). Falls back to sysfs if the
-    /// USBGuard CLI/daemon is unavailable.
-    #[serde(default = "default_true")]
-    pub auto_authorize: bool,
-
     #[serde(default = "default_timeout")]
     pub handshake_timeout_secs: u64,
 
@@ -75,7 +67,6 @@ impl Default for NodeConfig {
             clients: Vec::new(),
             state_file: default_node_state(),
             modprobe: true,
-            auto_authorize: true,
             handshake_timeout_secs: default_timeout(),
             max_sessions: default_max_sessions(),
             session_poll_secs: default_poll(),
@@ -168,7 +159,6 @@ impl NodeConfig {
             auto_bind: false,
             auto_unbind: false,
             modprobe: self.modprobe,
-            auto_authorize: self.auto_authorize,
             handshake_timeout_secs: self.handshake_timeout_secs,
             max_sessions: self.max_sessions,
             session_poll_secs: self.session_poll_secs,

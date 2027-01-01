@@ -141,10 +141,10 @@ fn peer_check(cfg: &PeerConfig, path: &Path) -> Result<ExitCode> {
     if !system::is_root() {
         bail!("peer daemon must run as root");
     }
-    if !system::ensure_module("usbip-host", cfg.modprobe)? {
+    if !system::ensure_module("usbip-host", true)? {
         bail!("usbip-host is not available");
     }
-    if !system::ensure_module("vhci-hcd", cfg.modprobe)? {
+    if !system::ensure_module("vhci-hcd", true)? {
         bail!("vhci-hcd is not available");
     }
     println!("config ok: {}", path.display());
@@ -220,14 +220,14 @@ mod tests {
             "usbflow",
             "tui",
             "--config",
-            "/tmp/peer.toml",
+            "/tmp/usbflow",
             "--url",
             "http://127.0.0.1:8080",
             "--refresh-ms",
             "250",
         ])
         .unwrap();
-        assert_eq!(cli.config, PathBuf::from("/tmp/peer.toml"));
+        assert_eq!(cli.config, PathBuf::from("/tmp/usbflow"));
         match cli.command {
             Some(Command::Tui { url, refresh_ms }) => {
                 assert_eq!(url.as_deref(), Some("http://127.0.0.1:8080"));
@@ -260,7 +260,7 @@ mod tests {
             &["usbflow", "--client-url", "http://127.0.0.1:8080"],
             &["usbflow", "tui", "--node-url", "http://127.0.0.1:8080"],
             &["usbflow", "tui", "--client-url", "http://127.0.0.1:8080"],
-            &["usbflow", "--peer-config", "/tmp/peer.toml"],
+            &["usbflow", "--peer-config", "/tmp/usbflow"],
         ];
         for args in cases {
             assert!(

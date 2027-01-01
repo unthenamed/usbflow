@@ -27,15 +27,15 @@ install: build
 	install -m 0755 target/release/usbflow "$(BINDIR)/"
 	install -d "$(UNITDIR)"
 	install -m 0644 deploy/usbflow-peer.service "$(UNITDIR)/"
-	install -d -m 0755 "$(CONFDIR)"
+	install -d -m 0750 "$(CONFDIR)"
 	@echo
 	@echo "Installed. Next:"
-	@echo "  1. sudo usbflow tui   (layar Pengaturan, isi semua setelan, tekan s untuk menyimpan $(CONFDIR)/peer.toml)"
+	@echo "  1. sudo usbflow tui   (layar Atur, isi setelan, tekan s untuk menyimpan $(CONFDIR)/usbflow)"
 	@echo "     Config default: TUI otomatis enable + start/restart service usbflow-peer setelah disimpan."
-	@echo "     Di layar Pengaturan: p start/restart, x stop."
-	@echo "  3. sudo systemctl daemon-reload"
-	@echo "  4. manual (opsional): sudo systemctl enable --now usbflow-peer"
-	@echo "     (foreground: sudo usbflow --config $(CONFDIR)/peer.toml)"
+	@echo "     Layar Sistem: Space start/stop, e enable/disable, p restart."
+	@echo "  2. sudo systemctl daemon-reload"
+	@echo "  3. manual (opsional): sudo systemctl enable --now usbflow-peer"
+	@echo "     (foreground: sudo usbflow --config $(CONFDIR)/usbflow)"
 
 uninstall:
 	rm -f "$(BINDIR)/usbflow" "$(BINDIR)/usbflowd" \

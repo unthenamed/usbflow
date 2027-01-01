@@ -1,12 +1,16 @@
-# usbflow configuration (`/etc/usbflow/peer.toml`)
+# usbflow configuration (`/etc/usbflow/usbflow`)
 #
 # File ini bisa dibuat dan diubah seluruhnya dari TUI: jalankan `usbflow tui`,
 # buka layar Atur (4), ubah setelan, lalu tekan s untuk menyimpan.
-# Layar Sistem (3) mengontrol service usbflow-peer dan usbguard.
+# Layar Sistem (3) mengontrol service usbflow-peer dan menampilkan FlowGuard.
 #
 # Every peer is symmetric: it can export local USB ports (Kirim) and attach
 # ports advertised by other peers (Terima) at the same time. One config, one
 # shared port, one state directory, one dashboard/TUI endpoint.
+#
+# FlowGuard is always active per physical port: ports selected for export are
+# locked until usbip-host owns the device, while unused ports stay free for
+# local drivers. No separate package, daemon or config file is required.
 #
 # No authentication is built in yet; keep the port on WireGuard/Tailscale or
 # behind a strict firewall. USB/IP data is also plaintext on the wire.
@@ -29,8 +33,9 @@ listen = "10.8.0.3:3240"
 # other peer's `peers`.
 peers = ["10.8.0.1:3240"]
 
-# Persistent state: local.json (selected ports + outbound peer list) and
-# remote.json (approvals, per-port toggles, owned vhci attachments).
+# Persistent state: local.json (selected ports + outbound peer list),
+# remote.json (approvals, per-port toggles, owned vhci attachments) and
+# guard.json (saved FlowGuard controller defaults).
 state_dir = "/var/lib/usbflow"
 
 # Accept any peer that connects. Approval can still be revoked in the
@@ -42,22 +47,6 @@ auto_attach = true
 
 # Keep a disconnected peer's devices for this long before detaching.
 offline_grace_secs = 3
-
-# Delay between failed attach attempts (device absent, busy, peer rebooting).
-retry_ms = 500
-
-handshake_timeout_secs = 10
-max_sessions = 16
-session_poll_secs = 2
-
-modprobe = true
-
-# Dynamically manage USBGuard while ports are enabled: add a temporary
-# `block via-port "<busid>"` guard so generic drivers never configure an
-# Android gadget, authorize it after usbip-host binds, and remove the guard
-# when the port is disabled. Falls back to sysfs if USBGuard is unavailable.
-# Turn off to leave USBGuard and kernel authorization untouched.
-auto_authorize = true
 
 # error | warn | info | debug | trace
 log_level = "info"

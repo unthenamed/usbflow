@@ -1,4 +1,4 @@
-//! Symmetric peer configuration (`/etc/usbflow/peer.toml`).
+//! Symmetric peer configuration (`/etc/usbflow/usbflow`).
 //!
 //! A peer combines both directions in one daemon: it exposes local USB ports,
 //! accepts control links from other peers, and attaches ports offered by the
@@ -18,7 +18,7 @@ use crate::config::{parse_toml, DEFAULT_PORT};
 use crate::node_config::NodeConfig;
 use crate::system;
 
-pub const DEFAULT_PEER_CONFIG: &str = "/etc/usbflow/peer.toml";
+pub const DEFAULT_PEER_CONFIG: &str = "/etc/usbflow/usbflow";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -61,31 +61,7 @@ pub struct PeerConfig {
     #[serde(default = "default_grace")]
     pub offline_grace_secs: u64,
 
-    /// Delay between failed attach attempts.
-    #[serde(default = "default_retry_ms")]
-    pub retry_ms: u64,
-
-    #[serde(default = "default_timeout")]
-    pub handshake_timeout_secs: u64,
-
-    #[serde(default = "default_max_sessions")]
-    pub max_sessions: usize,
-
-    #[serde(default = "default_poll")]
-    pub session_poll_secs: u64,
-
-    #[serde(default = "default_true")]
-    pub modprobe: bool,
-
-    /// Dynamically manage USBGuard authorization for exported ports: install a
-    /// temporary `block via-port "<busid>"` guard while a port is enabled,
-    /// authorize the device after `usbip-host` binds it, and clean the guard up
-    /// when the port is disabled. This keeps ADB/MTP mode switches from
-    /// resetting the gadget. Turn off to leave USBGuard and kernel
-    /// authorization untouched.
-    #[serde(default = "default_true")]
-    pub auto_authorize: bool,
-
+    /// Optional logging level (`error`, `warn`, `info`, `debug`, `trace`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_level: Option<String>,
 }
@@ -102,12 +78,6 @@ impl Default for PeerConfig {
             auto_approve: true,
             auto_attach: true,
             offline_grace_secs: default_grace(),
-            retry_ms: default_retry_ms(),
-            handshake_timeout_secs: default_timeout(),
-            max_sessions: default_max_sessions(),
-            session_poll_secs: default_poll(),
-            modprobe: true,
-            auto_authorize: true,
             log_level: None,
         }
     }
@@ -146,18 +116,6 @@ impl PeerConfig {
             .listen
             .parse()
             .with_context(|| format!("invalid listen {:?}", self.listen))?;
-        if self.handshake_timeout_secs == 0 {
-            bail!("`handshake_timeout_secs` must be greater than zero");
-        }
-        if self.retry_ms == 0 {
-            bail!("`retry_ms` must be greater than zero");
-        }
-        if self.max_sessions == 0 {
-            bail!("`max_sessions` must be greater than zero");
-        }
-        if self.session_poll_secs == 0 {
-            bail!("`session_poll_secs` must be greater than zero");
-        }
         let id = self.peer_id();
         if id.len() > 64
             || id.is_empty()
@@ -216,11 +174,10 @@ impl PeerConfig {
             advertise: self.advertise.clone(),
             clients: self.peers.clone(),
             state_file: self.state_dir.join("local.json"),
-            modprobe: self.modprobe,
-            auto_authorize: self.auto_authorize,
-            handshake_timeout_secs: self.handshake_timeout_secs,
-            max_sessions: self.max_sessions,
-            session_poll_secs: self.session_poll_secs,
+            modprobe: true,
+            handshake_timeout_secs: default_timeout(),
+            max_sessions: default_max_sessions(),
+            session_poll_secs: default_poll(),
             log_level: self.log_level.clone(),
         }
     }
@@ -231,10 +188,10 @@ impl PeerConfig {
             auto_approve: self.auto_approve,
             auto_attach: self.auto_attach,
             offline_grace_secs: self.offline_grace_secs,
-            retry_ms: self.retry_ms,
-            handshake_timeout_secs: self.handshake_timeout_secs,
+            retry_ms: default_retry_ms(),
+            handshake_timeout_secs: default_timeout(),
             state_file: self.state_dir.join("remote.json"),
-            modprobe: self.modprobe,
+            modprobe: true,
             log_level: self.log_level.clone(),
             self_id: Some(self.peer_id()),
         }
@@ -305,7 +262,6 @@ advertise = "10.8.0.1"
         assert_eq!(node.listen, "127.0.0.1:13240");
         assert_eq!(node.clients, ["127.0.0.1:23240", "127.0.0.1:33240"]);
         assert_eq!(node.state_file, dir.path().join("local.json"));
-        assert!(node.auto_authorize);
 
         let client = cfg.client_config();
         assert!(!client.auto_approve);
@@ -318,7 +274,7 @@ advertise = "10.8.0.1"
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("peer.toml");
+        let path = dir.path().join("nested").join("usbflow");
         let cfg = PeerConfig {
             peer_id: Some("mesin-b".into()),
             name: Some("Mesin B".into()),
@@ -326,7 +282,6 @@ advertise = "10.8.0.1"
             peers: vec!["10.8.0.1:3240".into()],
             state_dir: dir.path().join("state"),
             auto_approve: false,
-            auto_authorize: false,
             offline_grace_secs: 7,
             ..PeerConfig::default()
         };
@@ -349,7 +304,6 @@ advertise = "10.8.0.1"
         assert_eq!(loaded.listen, "10.8.0.2:3240");
         assert_eq!(loaded.peers, ["10.8.0.1:3240"]);
         assert!(!loaded.auto_approve);
-        assert!(!loaded.auto_authorize);
         assert_eq!(loaded.offline_grace_secs, 7);
         assert_eq!(loaded.state_dir, dir.path().join("state"));
     }
@@ -357,7 +311,7 @@ advertise = "10.8.0.1"
     #[test]
     fn sanitizes_toml_errors() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("peer.toml");
+        let path = dir.path().join("usbflow");
         fs::write(
             &path,
             "listen = \"0123456789abcdef0123456789abcdef\" broken\n",
@@ -380,11 +334,9 @@ advertise = "10.8.0.1"
         cfg.peers = vec!["bad:port".into()];
         assert!(cfg.validate_structure().is_err());
 
-        let mut cfg = config(dir.path());
-        cfg.retry_ms = 0;
-        assert!(cfg.validate_structure().is_err());
-
         let old = "listen = \"127.0.0.1:3240\"\n[auth]\nrequired = true\n";
         assert!(toml::from_str::<PeerConfig>(old).is_err());
+        let removed = "listen = \"127.0.0.1:3240\"\nauto_authorize = true\n";
+        assert!(toml::from_str::<PeerConfig>(removed).is_err());
     }
 }

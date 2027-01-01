@@ -26,7 +26,7 @@ pub struct NodeState {
     /// All peer control endpoints (config-derived plus dashboard additions).
     #[serde(default)]
     pub clients: Vec<String>,
-    /// Endpoints that last came from `peer.toml`; lets a restart apply
+    /// Endpoints that last came from `/etc/usbflow/usbflow`; lets a restart apply
     /// added/removed config peers without discarding dashboard additions.
     #[serde(default)]
     pub config_clients: Vec<String>,
@@ -53,7 +53,7 @@ pub struct ClientState {
     /// Overrides the config default once the user toggles it in the UI.
     #[serde(default)]
     pub auto_approve: Option<bool>,
-    /// Config value last applied. A changed `peer.toml` clears the runtime
+    /// Config value last applied. A changed `/etc/usbflow/usbflow` clears the runtime
     /// override so edits apply after restart; an unchanged config keeps it.
     #[serde(default)]
     pub config_auto_approve: Option<bool>,

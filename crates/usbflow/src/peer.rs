@@ -23,6 +23,7 @@ use crate::web::{self, Request, Response};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_DISPATCH_CONNECTIONS: usize = 128;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// First byte of the USB/IP v1.1.1 version field (`0x0111`, big-endian).
 const USBIP_FIRST_BYTE: u8 = 0x01;
@@ -180,9 +181,7 @@ impl PeerDaemon {
 
     fn route_connection(self: &Arc<Self>, stream: TcpStream, peer: SocketAddr) -> Result<()> {
         stream.set_nodelay(true).ok();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(self.cfg.handshake_timeout_secs)))
-            .ok();
+        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).ok();
         match peek_protocol(&stream)? {
             Some(Protocol::Control) => {
                 self.client.handle_node_connection(stream, peer);
@@ -225,7 +224,6 @@ impl PeerDaemon {
                 "local": self.node.view_value(),
                 "remote": self.client.view_value(),
             })),
-            _ if is_usbguard_api_path(&req.path) => self.route_node(&req.path, req),
             _ => {
                 if let Some(rest) = strip_role_prefix(&req.path, "send") {
                     return self.route_node(&rest, req);
@@ -268,10 +266,6 @@ fn peek_protocol(stream: &TcpStream) -> Result<Option<Protocol>> {
     Ok(classify_first_byte(first[0]))
 }
 
-fn is_usbguard_api_path(path: &str) -> bool {
-    path == "/api/usbguard" || path.starts_with("/api/usbguard/")
-}
-
 fn strip_role_prefix(path: &str, role: &str) -> Option<String> {
     let prefix = format!("/{role}");
     let rest = path.strip_prefix(&prefix)?;
@@ -300,9 +294,6 @@ mod tests {
         );
         assert_eq!(strip_role_prefix("/sender/api/state", "send"), None);
         assert_eq!(strip_role_prefix("/send", "send").as_deref(), Some("/"));
-        assert!(is_usbguard_api_path("/api/usbguard"));
-        assert!(is_usbguard_api_path("/api/usbguard/devices"));
-        assert!(!is_usbguard_api_path("/api/usbguardx"));
     }
 
     #[test]

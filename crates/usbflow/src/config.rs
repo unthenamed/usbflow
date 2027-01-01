@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::patterns::Acl;
 
-pub const DEFAULT_CONFIG_PATH: &str = "/etc/usbflow/usbflowd.toml";
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/usbflow/usbflow";
 pub const DEFAULT_PORT: u16 = 3240;
 
 /// Parse TOML without echoing the offending source line into logs or API
@@ -75,11 +75,6 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub modprobe: bool,
 
-    /// Dynamically manage USBGuard temporary port guards and authorize devices
-    /// after `usbip-host` binds them (USBGuard / Android ADB handoff).
-    #[serde(default = "default_true")]
-    pub auto_authorize: bool,
-
     /// Timeout for the USB/IP handshake (not for the data plane).
     #[serde(default = "default_timeout")]
     pub handshake_timeout_secs: u64,
@@ -111,7 +106,6 @@ impl fmt::Debug for Config {
             .field("auto_bind", &self.auto_bind)
             .field("auto_unbind", &self.auto_unbind)
             .field("modprobe", &self.modprobe)
-            .field("auto_authorize", &self.auto_authorize)
             .field("handshake_timeout_secs", &self.handshake_timeout_secs)
             .field("max_sessions", &self.max_sessions)
             .field("session_poll_secs", &self.session_poll_secs)
@@ -131,7 +125,6 @@ impl Default for Config {
             auto_bind: false,
             auto_unbind: true,
             modprobe: true,
-            auto_authorize: true,
             handshake_timeout_secs: default_timeout(),
             max_sessions: default_max_sessions(),
             session_poll_secs: default_poll(),

@@ -122,73 +122,38 @@ echo "$BUSID" > /sys/bus/usb/drivers/usbip-host/rebind  # reprobe usb_generic + 
 
 State `managed` membedakan device yang **dibind oleh usbflow** dari device yang sudah diexport admin. usbflow hanya meng-unbind device yang ia bind sendiri.
 
-### 4.1 USBGuard dinamis untuk ADB/MTP
+### 4.1 FlowGuard: otorisasi per port untuk ADB/MTP
 
 Android mereset gadget USB ketika host mengonfigurasi lalu melepas driver
 generik (misalnya saat `usbip-host` mengambil alih atau saat mode ADB+MTP
-berganti). Selama port aktif, `PortManager` bersama modul `usbguard.rs`
-mengelola aturan **temporary** USBGuard di posisi teratas rule set:
+berganti). `guard.rs` (FlowGuard) menyelesaikan ini langsung lewat sysfs kernel
+tanpa paket, daemon, CLI, atau file kebijakan eksternal. Tidak ada opsi
+`auto_authorize`; FlowGuard selalu aktif untuk port yang sedang dipakai.
 
-```text
-block via-port "<busid>" label "usbflow"
-```
+Prinsipnya per controller dan per port:
 
-Aturan hanya berlaku untuk busid port yang sedang di-enable dan membuat device
-baru tetap unauthorized sampai `usbip-host` bind. Setelah bind, `export::ensure_authorized` memanggil
-`usbguard allow-device via-port "<busid>"` (fallback sysfs `authorized=1` bila
-CLI/daemon tidak tersedia). Saat port dinonaktifkan/shutdown, aturan dihapus
-dan device diotorisasi lagi agar driver lokal bisa probe. Saat startup,
-reconcile membersihkan sisa aturan berlabel `usbflow` (mis. setelah crash) dan
-memasang ulang aturan untuk port yang tersimpan aktif. Bila `auto_authorize`
-false, semua aturan berlabel `usbflow` dibersihkan dan tidak ada aturan baru.
-Aturan ditambahkan dengan `append-rule --temporary`, sehingga usbflow tidak
-pernah mengubah aturan lain. Perlu dicatat, `usbguard remove-rule` menyimpan
-rule set aktif ke `rules.conf`; karena itu semua aturan usbflow berlabel
-`usbflow` dan leftover-nya dibersihkan saat startup. Akses ke CLI dibatasi
-timeout 1,5 detik dan hasil gagal tidak menghentikan export.
+1. Untuk setiap controller (`usb<N>`) yang memiliki minimal satu port aktif,
+   nilai asli `authorized_default` dibaca lalu disimpan ke
+   `<state_dir>/guard.json` (mode `0600`), kemudian ditulis `0`.
+2. Device non-hub pada controller terkelola yang berada di port aktif dan belum
+   dimiliki `usbip-host` dibuat unauthorized (`authorized=0`). Setelah
+   `usbip-host` bind, `export::ensure_authorized` menulis `authorized=1`.
+3. Device di port yang tidak aktif, semua hub, dan device virtual tidak
+   dikunci; device di port nonaktif tetap atau dikembalikan `authorized=1` agar
+   driver lokal (`usbhid`, `uvcvideo`, ...) bekerja normal.
+4. Saat port terakhir pada sebuah controller dinonaktifkan, atau saat daemon
+   shutdown, `authorized_default` controller itu dipulihkan ke nilai asli dan
+   catatannya dihapus dari `guard.json`. Controller tanpa port aktif tidak
+   pernah disentuh.
+5. `PortManager` memanggil `FlowGuard::reconcile` saat start, sinkronisasi
+   periodik, toggle port, dan shutdown. Bila pemulihan gagal (mis. sysfs
+   sementara tidak tersedia), catatan default asli tetap dipertahankan agar
+   dicoba lagi pada rekonsiliasi berikutnya.
 
-### 4.2 Manajemen USBGuard penuh
-
-Selain perlindungan port otomatis, `usbguard.rs` membungkus CLI USBGuard untuk
-operasi manajemen penuh yang independen dari kode GPL USBGuard (hanya memanggil
-program `usbguard` sebagai proses eksternal):
-
-- `snapshot` menggabungkan `list-devices`, `list-rules`, dan `get-parameter`
-  (`ImplicitPolicyTarget`, `InsertedDevicePolicy`) menjadi JSON
-  `UsbguardSnapshot`; parser menyimpan ID, target, rule mentah, nama, serial,
-  VID:PID, via-port, dan label, serta membersihkan karakter kontrol.
-- `apply_device` menjalankan `allow-device`/`block-device`/`reject-device`
-  untuk device ID numerik, dengan `--permanent` opsional. `PortManager`
-  mengingat block/reject manual per busid agar loop export tidak langsung
-  mengotorisasi ulang device; aksi allow atau toggle ulang port membersihkan
-  override tersebut.
-- `append_rule` memvalidasi panjang, karakter kontrol, dan target awal
-  (`allow`/`block`/`reject`/`match`) lalu memanggil `append-rule` dengan
-  `--after` dan `--temporary` opsional. `remove_rule` memanggil `remove-rule`.
-  Semua aturan sementara usbflow berlabel `usbflow` tetap direkonsiliasi oleh
-  `reconcile`; penghapusan manual aturan tersebut akan dipulihkan pada siklus
-  rekonsiliasi berikutnya bila port masih aktif.
-- `set_parameter` memvalidasi nama dan nilai yang diizinkan sebelum
-  `set-parameter`.
-
-CLI diserialisasi dengan mutex agar snapshot, aksi UI, dan reconcile tidak
-saling tumpang tindih, dan setiap pemanggilan dibatasi timeout 1,5 detik.
-Endpoint sisi kirim:
-
-| Method | Path | Body | Fungsi |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/api/usbguard` | — | snapshot `{available, error, auto_authorize, devices, rules, parameters}` |
-| `POST` | `/api/usbguard/devices` | `{id, target, permanent?}` | allow/block/reject device |
-| `POST` | `/api/usbguard/rules` | `{action:"append", rule, after?, temporary?}` atau `{action:"remove", id}` | tambah/hapus aturan |
-| `POST` | `/api/usbguard/parameters` | `{name, value}` | ubah parameter daemon |
-
-Rute yang sama tersedia di bawah `/send/api/usbguard...` pada peer simetris, dan
-alias `/api/usbguard...` di root peer diteruskan ke sisi kirim.
-Bila CLI/daemon USBGuard tidak tersedia, `GET` mengembalikan `available: false`
-dengan pesan error dan `POST` mengembalikan HTTP 400; tidak ada state usbflow
-yang rusak. Dashboard `peer.html`/`node.html` menambahkan panel USBGuard dengan
-mode runtime/permanen, dan TUI layar `5` menyediakan panel Perangkat, Aturan,
-dan Parameter dengan poller terpisah (`GET /api/usbguard` lewat endpoint kirim).
+Status FlowGuard (`active`, `locked_ports`, `controllers`, `error` opsional)
+disertakan di snapshot sisi kirim (`GET /api/state` maupun `/send/api/state`)
+dan ditampilkan di TUI serta dashboard. Karena hanya menyentuh controller yang
+memiliki port aktif, port lain tidak terpengaruh.
 
 ## 5. Client: attach ke `vhci-hcd`
 
@@ -291,21 +256,16 @@ Hub (`bDeviceClass = 0x09`) selalu ditolak untuk mencegah loop dan rekursi.
 
 ## 9. Persistensi
 
-`state_file` (default `/run/usbflow/state.json`) menyimpan:
+`state_dir` (default `/var/lib/usbflow`) menyimpan:
 
-```json
-{
-  "exports": {
-    "1-2": {
-      "original_driver": "usb",
-      "managed": true,
-      "exported_at": 1797388182
-    }
-  }
-}
-```
+- `local.json` — pilihan port fisik dan daftar peer tujuan;
+- `remote.json` — approval peer, toggle port, dan attachment vhci milik daemon;
+- `guard.json` — nilai asli `authorized_default` per controller yang sedang
+  dikelola FlowGuard, untuk pemulihan setelah restart/crash.
 
-Ditulis atomik (`tmp` + `rename`, mode `0600`). Karena berada di `/run`, state hilang saat reboot — sesuai karena binding driver juga tidak bertahan reboot.
+Semua file ditulis atomik (`tmp` + `rename`, mode `0600`). FlowGuard hanya
+menyimpan controller yang relevan dengan port aktif sehingga default controller
+lain tidak pernah diubah.
 
 ## 10. Kompatibilitas dan batasan
 
@@ -337,15 +297,15 @@ Ditulis atomik (`tmp` + `rename`, mode `0600`). Karena berada di `/run`, state h
 
 ## 10. Mode v2: peer simetris dan identitas port fisik
 
-Mode klasik (bagian 1–9) memilih **device** lewat busid saat import. Mode v2 memindahkan keputusan ke **port fisik** supaya device yang dicabut/colok atau berganti mode tetap tertangkap. Satu-satunya mode operasional sekarang adalah **peer simetris**: menjalankan `usbflow` tanpa subcommand akan langsung menyalakan sisi kirim (port manager + USB/IP server + link kontrol keluar) dan sisi terima (listener kontrol + approval + attach vhci) dalam satu proses, satu config `peer.toml`, satu state directory, dan satu dashboard/TUI. Subcommand lama (`node`, `client`, `both`, `server`, dan CLI klasik) sudah dihapus; istilah "node" dan "client" di bagian ini hanya nama internal dua sisi peer.
+Mode klasik (bagian 1–9) memilih **device** lewat busid saat import. Mode v2 memindahkan keputusan ke **port fisik** supaya device yang dicabut/colok atau berganti mode tetap tertangkap. Satu-satunya mode operasional sekarang adalah **peer simetris**: menjalankan `usbflow` tanpa subcommand akan langsung menyalakan sisi kirim (port manager + USB/IP server + link kontrol keluar) dan sisi terima (listener kontrol + approval + attach vhci) dalam satu proses, satu config `/etc/usbflow/usbflow`, satu state directory, dan satu dashboard/TUI. Subcommand lama (`node`, `client`, `both`, `server`, dan CLI klasik) sudah dihapus; istilah "node" dan "client" di bagian ini hanya nama internal dua sisi peer.
 
 ### 10.0 Peer simetris
 
 `PeerDaemon` membungkus `NodeDaemon` dan `ClientDaemon` dengan listener internal dimatikan (`new_embedded`), lalu memiliki satu listener TCP di `listen` yang melayani HTTP, kontrol, dan USB/IP sekaligus. Dispatcher mengintip byte pertama (`peek`) lalu meneruskan stream ke handler web, kontrol, atau USB/IP:
 
 - `GET /api/state` mengembalikan `{peer, local, remote}`; `local` adalah snapshot sisi kirim, `remote` snapshot sisi terima.
-- `/send/api/...` diteruskan ke handler sisi kirim; `/receive/api/...` ke sisi terima. Prefiks hanya cocok pada batas path (`/send/api/state`, bukan `/sender/...`). Manajemen USBGuard ada di `/send/api/usbguard...` karena berjalan di sisi fisik USB.
-- Path state dipisah: `local.json` untuk port terpilih + daftar peer tujuan (tanpa perlu mengubah `peer.toml` dari dashboard), `remote.json` untuk approval, toggle port, dan attachment vhci.
+- `/send/api/...` diteruskan ke handler sisi kirim; `/receive/api/...` ke sisi terima. Prefiks hanya cocok pada batas path (`/send/api/state`, bukan `/sender/...`). FlowGuard berjalan di sisi fisik USB dan statusnya ikut di snapshot sisi kirim.
+- Path state dipisah: `local.json` untuk port terpilih + daftar peer tujuan (tanpa perlu mengubah `/etc/usbflow/usbflow` dari dashboard), `remote.json` untuk approval, toggle port, dan attachment vhci.
 - `peer_id` yang sama dengan identitas koneksi kontrol masuk ditolak, sehingga peer tidak pernah attach port-nya sendiri bila endpoint diri salah didaftarkan di `peers`.
 - Untuk pertukaran dua arah, kedua peer saling mencantumkan endpoint port bersama satu sama lain di `peers`; peer yang hanya menerima tidak perlu mengisi `peers`, dan peer yang hanya mengirim cukup tidak didaftarkan di peer lain. Tidak ada autentikasi bawaan; lindungi port bersama lewat WireGuard/firewall/LAN tepercaya.
 - Multidevice tetap per port: banyak port lokal dapat di-arm bersamaan, dan setiap port remote dari banyak peer mendapat slot vhci sendiri. Worker attach paralel per port, sementara langkah lokal pemilihan vhci + tulis `attach` diserialkan dengan mutex.
@@ -431,18 +391,45 @@ Peer simetris menyajikan kedua tabel di atas dalam satu listener: dashboard utam
 
 ### 10.5 TUI dan editor config
 
-`usbflow tui` adalah program terminal (ratatui + crossterm) yang menjadi **client HTTP** dari endpoint dashboard di atas sekaligus editor lokal untuk `peer.toml`. URL default diturunkan dari `listen` di `peer.toml` (alamat unspecified `0.0.0.0`/`::` dipetakan ke loopback). TUI memetakan satu URL dasar menjadi `.../send` dan `.../receive`, dan bisa dioverride dengan `--url` (mis. lewat SSH tunnel/VPN).
+`usbflow tui` adalah program terminal (ratatui + crossterm) yang menjadi
+**client HTTP** dari endpoint dashboard di atas sekaligus editor lokal untuk
+`/etc/usbflow/usbflow`. URL default diturunkan dari `listen` di config (alamat
+unspecified `0.0.0.0`/`::` dipetakan ke loopback). TUI memetakan satu URL dasar
+menjadi `.../send` dan `.../receive`, dan bisa dioverride dengan `--url` (mis.
+lewat SSH tunnel/VPN).
 
-Layar `Sistem` (`3`) menampilkan status `systemctl is-active`/`is-enabled` serta kontrol start/stop (`Space`/`Enter`), enable/disable (`e`), dan restart (`p`) untuk `usbflow-peer.service` dan `usbguard.service`; unit yang belum terpasang ditangani tanpa crash. Layar `USBGuard` (`5`) menampilkan snapshot daemon dan meneruskan aksi allow/block/reject device, append/remove aturan, serta ganti parameter lewat API sisi kirim; mode aksi default sementara dan bisa diganti permanen dengan `p`. Bila USBGuard tidak tersedia, layar menampilkan status kosong yang jelas tanpa mengganggu layar lain. Layar `Atur` (`4`) memuat `PeerConfig` draft dari file (atau `PeerConfig::default()` bila file belum ada). Semua field dapat diubah: identitas, `listen` (satu port bersama), advertise, `peers`, state dir, dan seluruh knob runtime (`auto_approve`, `auto_attach`, grace/retry/timeout/max sessions/poll, `modprobe`, `auto_authorize`, log level). Field boolean di-toggle dengan `Space`/`Enter`; field teks/angka/list dibuka sebagai input overlay. `s` memvalidasi struktur (`PeerConfig::validate_structure`, termasuk validasi endpoint/angka) lalu menulis file secara atomik dengan mode `0600` lewat `PeerConfig::save`. Bila file belum ada, layar Atur menjadi layar awal. Perubahan file berlaku setelah daemon di-restart; TUI tidak menulis sysfs dan tetap bergantung pada API dashboard untuk aksi runtime.
+TUI memiliki empat layar: **Kirim** (`1`), **Terima** (`2`), **Sistem** (`3`),
+dan **Atur** (`4`). Strip status menampilkan status kirim, terima, `service`,
+dan `flowguard`. Layar `Sistem` menampilkan status `systemctl
+is-active`/`is-enabled` serta kontrol start/stop (`Space`/`Enter`),
+enable/disable (`e`), dan restart (`p`) untuk `usbflow-peer.service`; FlowGuard
+ditampilkan sebagai kartu status tanpa saklar karena selalu aktif. Layar `Atur`
+memuat `PeerConfig` draft dari file (atau `PeerConfig::default()` bila file
+belum ada) dengan sepuluh field ringkas: `PeerId`, `Nama`, `Listen`,
+`Advertise`, `Peers`, `StateDir`, `AutoApprove`, `AutoAttach`,
+`OfflineGrace`, dan `LogLevel`. Baris terpilih menampilkan petunjuk singkat.
+Field boolean di-toggle dengan `Space`/`Enter`; field teks/angka/list dibuka
+sebagai input overlay. `s` memvalidasi struktur (`PeerConfig::validate_structure`)
+lalu menulis file secara atomik dengan mode `0600` lewat `PeerConfig::save`.
+Bila file belum ada, layar Atur menjadi layar awal. Untuk config default, `s`
+juga enable lalu start/restart service `usbflow-peer`.
 
 Desainnya sengaja tidak menyentuh sysfs atau USB/IP langsung:
 
-- Tiga thread poller mengambil `GET /api/state` untuk node dan client serta `GET /api/usbguard` untuk USBGuard secara periodik; TUI tidak pernah terblokir saat salah satu endpoint mati karena request memakai timeout dan hasilnya dikirim lewat channel.
-- Satu action worker mengeksekusi `POST` berurutan dan melaporkan hasilnya ke event loop; setelah aksi berhasil, kedua poller dipaksa segera refresh.
-- Snapshot terakhir dipertahankan saat polling gagal, sehingga tabel tetap terlihat dengan indikator `offline` dan pesan error; bila belum ada snapshot sama sekali, layar menampilkan panel error dan panduan.
-- Semua keputusan tetap dijalankan daemon (pre-arm `match_busid`, sync, attach/detach vhci, approval), jadi TUI tidak menduplikasi state atau aturan keamanan.
+- Tiga thread poller mengambil `GET /api/state` untuk kirim, terima, dan status
+  service secara periodik; TUI tidak pernah terblokir saat salah satu endpoint
+  mati karena request memakai timeout dan hasilnya dikirim lewat channel.
+- Satu action worker mengeksekusi `POST` berurutan dan melaporkan hasilnya ke
+  event loop; setelah aksi berhasil, poller dipaksa segera refresh.
+- Snapshot terakhir dipertahankan saat polling gagal, sehingga tabel tetap
+  terlihat dengan indikator `offline` dan pesan error; bila belum ada snapshot
+  sama sekali, layar menampilkan panel error dan panduan.
+- Semua keputusan tetap dijalankan daemon (pre-arm `match_busid`, sync,
+  attach/detach vhci, approval, FlowGuard), jadi TUI tidak menduplikasi state
+  atau aturan keamanan.
 
-Karena memakai API HTTP yang sama, TUI tidak menambah autentikasi baru: jangan ekspos dashboard ke jaringan yang tidak tepercaya.
+Karena memakai API HTTP yang sama, TUI tidak menambah autentikasi baru: jangan
+ekspos dashboard ke jaringan yang tidak tepercaya.
 
 ### 10.6 Batas dan keamanan
 

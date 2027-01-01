@@ -13,6 +13,8 @@ use usbip_proto::{
     USB_SPEED_HIGH, USB_SPEED_LOW, USB_SPEED_SUPER, USB_SPEED_SUPER_PLUS, USB_SPEED_UNKNOWN,
 };
 
+use crate::system;
+
 /// USB/IP driver name.
 pub const USBIP_HOST_DRIVER: &str = "usbip-host";
 
@@ -29,7 +31,7 @@ pub struct LocalDevice {
     pub manufacturer: Option<String>,
     pub serial: Option<String>,
     pub driver: Option<String>,
-    /// Kernel authorization state (`authorized`), normally 1. USBGuard keeps
+    /// Kernel authorization state (`authorized`), normally 1. FlowGuard keeps
     /// matched devices at 0 so their interfaces are not configured before
     /// `usbip-host` claims them.
     pub authorized: Option<bool>,
@@ -162,8 +164,39 @@ impl Sysfs {
         self.root.join("bus/usb/drivers").join(driver)
     }
 
+    pub fn controller_dir(&self, busnum: u32) -> PathBuf {
+        self.usb_devices_dir().join(format!("usb{busnum}"))
+    }
+
     pub fn drivers_probe(&self) -> PathBuf {
         self.root.join("bus/usb/drivers_probe")
+    }
+
+    /// Read a controller root hub's default authorization state.
+    pub fn authorized_default(&self, busnum: u32) -> Option<bool> {
+        self.dec_attr(&self.controller_dir(busnum), "authorized_default")
+            .map(|value| value != 0)
+    }
+
+    pub fn write_authorized_default(&self, busnum: u32, authorized: bool) -> Result<()> {
+        let path = self.controller_dir(busnum).join("authorized_default");
+        system::write_sysfs(&path, if authorized { "1" } else { "0" })
+            .with_context(|| format!("cannot set authorized_default on usb{busnum}"))
+    }
+
+    pub fn write_device_authorized(&self, busid: &str, authorized: bool) -> Result<()> {
+        if !is_safe_busid(busid) {
+            bail!("invalid busid {busid:?}");
+        }
+        let path = self.device_dir(busid).join("authorized");
+        system::write_sysfs(&path, if authorized { "1" } else { "0" })
+            .with_context(|| format!("cannot set authorized on USB device {busid}"))
+    }
+
+    pub fn controller_is_virtual(&self, busnum: u32) -> bool {
+        fs::canonicalize(self.controller_dir(busnum))
+            .map(|path| path.to_string_lossy().contains("vhci_hcd"))
+            .unwrap_or(false)
     }
 
     /// Enumerate physical USB devices (root hubs and interfaces excluded).
@@ -399,6 +432,11 @@ pub fn sysfs_speed_to_usbip(raw: &str) -> u32 {
         "10000" | "20000" => USB_SPEED_SUPER_PLUS,
         _ => USB_SPEED_UNKNOWN,
     }
+}
+
+/// Controller (root hub) number encoded in the first part of a busid.
+pub fn controller_number(busid: &str) -> Option<u32> {
+    busid.split('-').next()?.parse().ok()
 }
 
 /// Busids are sysfs directory names; never allow path traversal.

@@ -7,15 +7,12 @@
 
 [Unit]
 Description=usbflow (symmetric USB port sender/receiver)
-# usbguard.service is optional; ordering only applies when it is installed and
-# enabled. Starting USBGuard first lets usbflow bind then authorize affected
-# Android ADB devices without a window where the daemon re-applies its policy.
-After=network-online.target usbguard.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/usbflow --config /etc/usbflow/peer.toml
+ExecStart=/usr/local/bin/usbflow --config /etc/usbflow/usbflow
 Restart=on-failure
 RestartSec=2s
 
@@ -23,7 +20,8 @@ RestartSec=2s
 # for outgoing ports and attaches incoming ports to vhci-hcd.
 User=root
 
-# local.json and remote.json (selections, peers, approvals, attachments).
+# local.json, remote.json and guard.json (selections, peers, approvals,
+# attachments and saved FlowGuard controller defaults).
 StateDirectory=usbflow
 StateDirectoryMode=0750
 
@@ -35,9 +33,6 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-
-# If `modprobe = true` in the config, modprobe runs as root. Set it to false
-# and pre-load usbip-host and vhci-hcd if you want to forbid module loading.
 
 [Install]
 WantedBy=multi-user.target

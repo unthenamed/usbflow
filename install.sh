@@ -3,11 +3,12 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/unthenamed/usbflow/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/unthenamed/usbflow/main/install.sh | bash -s -- --with-usbguard
+#   curl -fsSL https://raw.githubusercontent.com/unthenamed/usbflow/main/install.sh | bash -s -- --skip-tests
 #
 # The script installs dependencies, verifies the USB/IP kernel modules, builds
 # usbflow, installs /usr/local/bin/usbflow and the systemd unit, and starts the
-# service when /etc/usbflow/peer.toml already exists.
+# service when /etc/usbflow/usbflow already exists. FlowGuard is built into the
+# binary and needs no separate package, daemon or config file.
 set -euo pipefail
 
 REPO_URL="${USBFLOW_REPO_URL:-https://github.com/unthenamed/usbflow.git}"
@@ -15,10 +16,8 @@ REF="${USBFLOW_REF:-main}"
 SRC_DIR=""
 SKIP_TESTS=0
 NO_START=0
-WITH_USBGUARD=0
 TMP_DIR=""
 APT_UPDATED=0
-USBGUARD_RULES_CREATED=0
 
 say() { printf '==> %s\n' "$*"; }
 warn() { printf 'PERINGATAN: %s\n' "$*" >&2; }
@@ -33,7 +32,6 @@ Pemakaian:
   curl -fsSL https://raw.githubusercontent.com/unthenamed/usbflow/main/install.sh | bash -s -- [opsi]
 
 Opsi:
-  --with-usbguard   Pasang USBGuard dan siapkan aturan ADB bila rules.conf belum ada.
   --skip-tests      Lewati `cargo test` (lebih cepat).
   --no-start        Jangan enable/start/restart service systemd.
   --ref <ref>       Branch/tag/commit repo yang di-build (default: main).
@@ -41,7 +39,8 @@ Opsi:
   --src <dir>       Build dari checkout lokal yang sudah ada (tidak clone).
   -h, --help        Tampilkan bantuan ini.
 
-Config /etc/usbflow/peer.toml yang sudah ada tidak pernah ditimpa.
+Config /etc/usbflow/usbflow yang sudah ada tidak pernah ditimpa.
+FlowGuard sudah menyatu di binary usbflow (tanpa paket atau service terpisah).
 Script memakai `sudo` bila dijalankan sebagai user biasa.
 EOF
 }
@@ -55,7 +54,6 @@ trap cleanup EXIT
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --with-usbguard) WITH_USBGUARD=1 ;;
         --skip-tests) SKIP_TESTS=1 ;;
         --no-start) NO_START=1 ;;
         --ref)
@@ -274,43 +272,10 @@ build_and_install() {
     if [[ ! -d /etc/usbflow ]]; then
         run_root install -d -m 0750 /etc/usbflow
     fi
-}
-
-setup_usbguard() {
-    if ! command -v usbguard >/dev/null 2>&1; then
-        say "Memasang USBGuard..."
-        install_packages usbguard || die "Gagal memasang paket usbguard"
-    fi
-
-    local rules=/etc/usbguard/rules.conf
-    if [[ ! -e "$rules" ]]; then
-        run_root install -d -m 0750 /etc/usbguard
-        printf 'block with-interface one-of { ff:42:01 }\nallow\n' |
-            run_root tee "$rules" >/dev/null
-        run_root chmod 0600 "$rules"
-        USBGUARD_RULES_CREATED=1
-        say "Aturan USBGuard ADB dibuat di $rules (mode 0600)."
-    elif run_root grep -q 'ff:42:01' "$rules"; then
-        say "Aturan USBGuard ADB sudah ada di $rules; tidak diubah."
-    else
-        warn "$rules sudah ada tanpa aturan block ff:42:01; tidak diubah. Tambahkan 'block with-interface one-of { ff:42:01 }' sebelum aturan 'allow' (lihat README bagian Android ADB)."
-    fi
-
-    if have_systemd; then
-        if (( NO_START )); then
-            say "Melewati start USBGuard karena --no-start."
-            return 0
+    if [[ -d /etc/usbflow && ! -f /etc/usbflow/usbflow ]]; then
+        if run_root find /etc/usbflow -maxdepth 1 -type f -print -quit 2>/dev/null | grep -q .; then
+            warn "Config lama di /etc/usbflow tidak dipakai lagi; buat /etc/usbflow/usbflow lewat 'sudo usbflow tui'."
         fi
-        run_root systemctl enable usbguard >/dev/null 2>&1 || warn "Gagal enable usbguard"
-        if run_root systemctl is-active --quiet usbguard; then
-            if (( USBGUARD_RULES_CREATED )); then
-                run_root systemctl restart usbguard || warn "Gagal restart usbguard"
-            fi
-        else
-            run_root systemctl start usbguard || warn "Gagal start usbguard"
-        fi
-    else
-        warn "systemd tidak berjalan; USBGuard tidak di-start otomatis."
     fi
 }
 
@@ -324,13 +289,13 @@ start_usbflow() {
         return 0
     fi
 
-    if [[ ! -f /etc/usbflow/peer.toml ]]; then
-        say "Config /etc/usbflow/peer.toml belum ada; service belum dijalankan."
+    if [[ ! -f /etc/usbflow/usbflow ]]; then
+        say "Config /etc/usbflow/usbflow belum ada; service belum dijalankan."
         return 0
     fi
 
     if ! have_systemd; then
-        warn "systemd tidak berjalan; daemon tidak di-start otomatis. Jalankan manual: sudo usbflow --config /etc/usbflow/peer.toml"
+        warn "systemd tidak berjalan; daemon tidak di-start otomatis. Jalankan manual: sudo usbflow --config /etc/usbflow/usbflow"
         return 0
     fi
 
@@ -364,10 +329,6 @@ if have_systemd; then
     run_root systemctl daemon-reload || die "systemctl daemon-reload gagal"
 fi
 
-if (( WITH_USBGUARD )); then
-    setup_usbguard
-fi
-
 if have_systemd; then
     start_usbflow
 else
@@ -378,13 +339,13 @@ printf '\n'
 say "Instalasi selesai."
 printf '%s\n' "  Binary : /usr/local/bin/usbflow"
 printf '%s\n' "  Unit   : /etc/systemd/system/usbflow-peer.service"
-if [[ ! -f /etc/usbflow/peer.toml ]]; then
+if [[ ! -f /etc/usbflow/usbflow ]]; then
     printf '%s\n' "  Config : belum ada"
     printf '%s\n' ""
     printf '%s\n' "Langkah berikutnya:"
     printf '%s\n' "  sudo usbflow tui   # isi layar Atur (4), lalu tekan s untuk menyimpan"
 else
-    printf '%s\n' "  Config : /etc/usbflow/peer.toml (tidak diubah)"
+    printf '%s\n' "  Config : /etc/usbflow/usbflow (tidak diubah)"
 fi
 printf '%s\n' "  Cek    : sudo usbflow check"
 printf '%s\n' "  Status : systemctl status usbflow-peer"

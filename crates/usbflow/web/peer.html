@@ -68,10 +68,6 @@
   .hint { color:var(--muted); font-size:12px; margin-top:10px; }
   .switch { display:flex; gap:8px; align-items:center; color:var(--muted);
             font-size:12px; }
-  select { background:#0d1117; border:1px solid var(--line); color:var(--text);
-           border-radius:6px; padding:6px 9px; font:inherit; }
-  button.small { padding:3px 8px; font-size:12px; }
-  .actions { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
   @media (max-width:800px) {
     main { padding:14px; }
     th:nth-child(3), td:nth-child(3), th:nth-child(4), td:nth-child(4) { display:none; }
@@ -123,22 +119,17 @@
       mengizinkannya, lalu aktifkan port yang ingin dipakai. Port yang sedang berganti
       mode di-detach dan di-attach ulang otomatis; setiap port memakai vhci sendiri.</p>
   </section>
+
   <section>
-    <h2>USBGuard — kebijakan perangkat &amp; port</h2>
-    <div id="usbguard"><div class="empty">Memuat USBGuard…</div></div>
-    <p class="hint">Kelola daemon USBGuard yang sama dengan aturan port sementara usbflow.
-      Allow/block/reject berlaku runtime; centang permanen untuk menulis perubahan perangkat
-      dan aturan baru ke rules.conf. Aturan temporary hilang saat USBGuard restart.</p>
+    <h2>FlowGuard</h2>
+    <div id="flowguard"><div class="empty">Memuat FlowGuard…</div></div>
+    <p class="hint">Selalu aktif per port: port yang dipakai dikunci, port lain tetap bebas
+      untuk driver lokal. Tidak perlu paket atau service terpisah.</p>
   </section>
 </main>
 
 <script>
 let state = null;
-let guard = null;
-let guardError = null;
-let guardPermanent = false;
-const UG_URL = '/send/api/usbguard';
-const UG_BASE = '/send/api/usbguard';
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
   '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
@@ -282,6 +273,25 @@ function renderRemoteNode(n) {
   </div>`;
 }
 
+function renderGuard(guard) {
+  const root = $('flowguard');
+  if (!guard) {
+    root.innerHTML = '<div class="empty">FlowGuard belum melaporkan status.</div>';
+    return;
+  }
+  const cls = guard.error ? 'bad' : guard.active ? 'ok' : '';
+  const label = guard.error ? 'gangguan' : guard.active ? 'aktif' : 'siaga';
+  const controllers = (guard.controllers || []).length
+    ? guard.controllers.map(esc).join(', ')
+    : '—';
+  root.innerHTML = `<div class="cards">
+      <div class="card"><div class="label">Status</div><div class="value">${badge(label, cls)}</div></div>
+      <div class="card"><div class="label">Port terkunci</div><div class="value">${guard.locked_ports ?? 0}</div></div>
+      <div class="card"><div class="label">Controller</div><div class="value">${controllers}</div></div>
+    </div>
+    ${guard.error ? `<div class="err">${esc(guard.error)}</div>` : ''}`;
+}
+
 function render() {
   if (!state) return;
   const local = state.local;
@@ -296,142 +306,12 @@ function render() {
   $('auto-approve').checked = !!remote.auto_approve;
   renderLocalPorts(local.ports);
   renderLinks(local.clients);
+  renderGuard(local.guard);
   if (!remote.nodes.length) {
     $('remote-nodes').innerHTML = '<div class="empty">Belum ada peer yang mendial peer ini. Jalankan usbflow di mesin lain dan arahkan endpoint tujuan ke peer ini.</div>';
   } else {
     $('remote-nodes').innerHTML = remote.nodes.map(renderRemoteNode).join('');
   }
-}
-
-
-function targetBadge(target) {
-  if (target === 'allow') return 'ok';
-  if (target === 'block') return 'warn';
-  if (target === 'reject') return 'bad';
-  return '';
-}
-
-function renderUsbguard() {
-  const root = $('usbguard');
-  if (!root) return;
-  if (!guard) {
-    root.innerHTML = `<div class="empty">USBGuard tidak tersedia${guardError ? ': ' + esc(guardError) : ''}</div>`;
-    return;
-  }
-  if (!guard.available) {
-    root.innerHTML = `<div class="empty">USBGuard tidak tersedia${guard.error ? ': ' + esc(guard.error) : ''}</div>`;
-    return;
-  }
-  const oldInput = $('ug-rule-input');
-  const draftRule = oldInput ? oldInput.value : '';
-  const hadFocus = oldInput && document.activeElement === oldInput;
-  const params = (guard.parameters || []).map((p) => {
-    const options = p.name === 'ImplicitPolicyTarget'
-      ? ['allow', 'block', 'reject']
-      : p.name === 'InsertedDevicePolicy'
-        ? ['block', 'reject', 'apply-policy']
-        : [p.value];
-    return `<tr>
-      <td class="mono">${esc(p.name)}</td>
-      <td><div class="actions">
-        <select data-param="${esc(p.name)}">${options.map((o) =>
-          `<option value="${esc(o)}" ${o === p.value ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>
-        <button class="small" data-action="ug-save-param" data-name="${esc(p.name)}">Simpan</button>
-      </div></td>
-    </tr>`;
-  }).join('') || '<tr><td colspan="2" class="muted">—</td></tr>';
-  const deviceRows = (guard.devices || []).map((d) => {
-    const meta = [
-      d.vid_pid,
-      d.via_port ? 'port ' + d.via_port : null,
-      d.serial ? 'serial ' + d.serial : null,
-    ].filter(Boolean).join(' · ');
-    return `<tr>
-      <td class="mono">${d.id}</td>
-      <td>${badge(d.target, targetBadge(d.target))}</td>
-      <td>${esc(d.name || '(tanpa nama)')}<div class="muted">${esc(meta)}</div></td>
-      <td><div class="actions">
-        <button class="small" data-action="ug-device" data-id="${d.id}" data-target="allow">Allow</button>
-        <button class="small" data-action="ug-device" data-id="${d.id}" data-target="block">Block</button>
-        <button class="small danger" data-action="ug-device" data-id="${d.id}" data-target="reject">Reject</button>
-      </div></td>
-    </tr>`;
-  }).join('') || '<tr><td colspan="4" class="empty">Tidak ada device USBGuard.</td></tr>';
-  const ruleRows = (guard.rules || []).map((r) => `<tr>
-      <td class="mono">${r.id}</td>
-      <td>${badge(r.target, targetBadge(r.target))}</td>
-      <td class="mono">${esc(r.rule)}</td>
-      <td><button class="small danger" data-action="ug-remove-rule" data-id="${r.id}">Hapus</button></td>
-    </tr>`).join('') || '<tr><td colspan="4" class="empty">Tidak ada aturan USBGuard.</td></tr>';
-  root.innerHTML = `
-    <div class="cards">
-      <div class="card"><div class="label">Daemon</div><div class="value">${badge('tersedia', 'ok')}</div></div>
-      <div class="card"><div class="label">Auto-authorize port</div><div class="value">${guard.auto_authorize ? badge('on', 'ok') : badge('off', '')}</div></div>
-      <div class="card"><div class="label">Device / aturan</div><div class="value">${(guard.devices || []).length} / ${(guard.rules || []).length}</div></div>
-    </div>
-    ${guard.error ? `<div class="err" style="margin-bottom:12px">${esc(guard.error)}</div>` : ''}
-    <div class="row" style="margin-bottom:10px">
-      <label class="switch"><input type="checkbox" id="ug-permanent" ${guardPermanent ? 'checked' : ''}> permanen (simpan ke rules.conf)</label>
-    </div>
-    <h2>Perangkat</h2>
-    <table>
-      <thead><tr><th style="width:60px">ID</th><th style="width:90px">Target</th>
-      <th>Perangkat</th><th style="width:200px">Aksi</th></tr></thead>
-      <tbody>${deviceRows}</tbody>
-    </table>
-    <h2 style="margin-top:18px">Aturan</h2>
-    <table>
-      <thead><tr><th style="width:60px">ID</th><th style="width:90px">Target</th>
-      <th>Aturan</th><th style="width:80px"></th></tr></thead>
-      <tbody>${ruleRows}</tbody>
-    </table>
-    <div class="row" style="margin-top:10px">
-      <input type="text" id="ug-rule-input" placeholder='allow id 1234:5678 name "Perangkat"'>
-      <button class="primary" data-action="ug-add-rule">Tambah aturan</button>
-    </div>
-    <h2 style="margin-top:18px">Parameter</h2>
-    <table>
-      <thead><tr><th style="width:220px">Nama</th><th>Nilai</th></tr></thead>
-      <tbody>${params}</tbody>
-    </table>`;
-  const newInput = $('ug-rule-input');
-  if (newInput) {
-    newInput.value = draftRule;
-    if (hadFocus) newInput.focus();
-  }
-}
-
-async function refreshUsbguard() {
-  try {
-    const res = await fetch(UG_URL, { cache: 'no-store' });
-    if (!res.ok) throw new Error(await res.text());
-    guard = await res.json();
-    guardError = null;
-  } catch (err) {
-    guard = null;
-    guardError = err.message;
-  }
-  renderUsbguard();
-}
-
-function usbguardDevice(id, target) {
-  post(UG_BASE + '/devices', { id: Number(id), target, permanent: guardPermanent });
-}
-function usbguardRemoveRule(id) {
-  if (!confirm('Hapus aturan USBGuard #' + id + '?')) return;
-  post(UG_BASE + '/rules', { action: 'remove', id: Number(id) });
-}
-function usbguardAddRule() {
-  const input = $('ug-rule-input');
-  const rule = input ? input.value.trim() : '';
-  if (!rule) return;
-  post(UG_BASE + '/rules', { action: 'append', rule, temporary: !guardPermanent });
-  if (input) input.value = '';
-}
-function usbguardSaveParam(button) {
-  const select = button.parentElement ? button.parentElement.querySelector('select') : null;
-  if (!select) return;
-  post(UG_BASE + '/parameters', { name: button.dataset.name, value: select.value });
 }
 
 async function refresh() {
@@ -453,7 +333,6 @@ async function post(path, body) {
   });
   if (!res.ok) alert('Gagal: ' + await res.text());
   await refresh();
-  await refreshUsbguard();
 }
 
 function toggleLocalPort(busid, enabled) {
@@ -482,7 +361,7 @@ function toggleAuto(enabled) {
 document.getElementById('auto-approve').addEventListener('change', (ev) => {
   toggleAuto(ev.target.checked);
 });
-document.getElementById('refresh-btn').addEventListener('click', () => { refresh(); refreshUsbguard(); });
+document.getElementById('refresh-btn').addEventListener('click', refresh);
 document.getElementById('add-link-btn').addEventListener('click', addLink);
 document.addEventListener('change', (ev) => {
   const el = ev.target;
@@ -491,7 +370,6 @@ document.addEventListener('change', (ev) => {
   if (el.dataset.action === 'toggle-remote') {
     toggleRemotePort(el.dataset.nodeId, el.dataset.busid, el.checked);
   }
-  if (el.id === 'ug-permanent') guardPermanent = el.checked;
 });
 document.addEventListener('click', (ev) => {
   const el = ev.target.closest ? ev.target.closest('[data-action]') : null;
@@ -499,15 +377,9 @@ document.addEventListener('click', (ev) => {
   const action = el.dataset.action;
   if (action === 'remove-link') removeLink(el.dataset.endpoint);
   if (action === 'node-action') nodeAction(el.dataset.nodeId, el.dataset.op);
-  if (action === 'ug-device') usbguardDevice(el.dataset.id, el.dataset.target);
-  if (action === 'ug-remove-rule') usbguardRemoveRule(el.dataset.id);
-  if (action === 'ug-add-rule') usbguardAddRule();
-  if (action === 'ug-save-param') usbguardSaveParam(el);
 });
 refresh();
-refreshUsbguard();
 setInterval(refresh, 1000);
-setInterval(refreshUsbguard, 3000);
 </script>
 </body>
 </html>

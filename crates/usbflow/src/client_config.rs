@@ -11,8 +11,6 @@ use serde::Deserialize;
 
 use crate::config::parse_toml;
 
-pub const DEFAULT_CLIENT_CONFIG: &str = "/etc/usbflow/client.toml";
-
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {

@@ -40,7 +40,6 @@ use crate::client::Endpoint;
 use crate::config::parse_toml;
 use crate::control::PortState;
 use crate::peer_config::PeerConfig;
-use crate::usbguard::PARAMETERS;
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(1500);
 const POST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -304,6 +303,18 @@ struct NodeSnapshot {
     node: NodeMeta,
     ports: Vec<PortState>,
     clients: Vec<NodeClient>,
+    #[serde(default)]
+    guard: Option<GuardSnapshot>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GuardSnapshot {
+    active: bool,
+    locked_ports: usize,
+    #[serde(default)]
+    controllers: Vec<String>,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -361,46 +372,6 @@ struct ClientAttachment {
     vid_pid: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct UsbguardSnapshot {
-    available: bool,
-    #[serde(default)]
-    error: Option<String>,
-    #[serde(default)]
-    auto_authorize: bool,
-    #[serde(default)]
-    devices: Vec<UsbguardRule>,
-    #[serde(default)]
-    rules: Vec<UsbguardRule>,
-    #[serde(default)]
-    parameters: Vec<UsbguardParameter>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct UsbguardRule {
-    id: u32,
-    #[serde(default)]
-    target: String,
-    #[serde(default)]
-    rule: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    serial: Option<String>,
-    #[serde(default)]
-    vid_pid: Option<String>,
-    #[serde(default)]
-    via_port: Option<String>,
-    #[serde(default)]
-    label: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct UsbguardParameter {
-    name: String,
-    value: String,
-}
-
 struct Remote<T> {
     data: Option<T>,
     error: Option<String>,
@@ -418,7 +389,6 @@ impl<T> Default for Remote<T> {
 enum Event {
     Node(Result<NodeSnapshot, String>),
     Client(Result<ClientSnapshot, String>),
-    Usbguard(Result<UsbguardSnapshot, String>),
     Action(Result<String, String>),
     Service(Result<SystemStatus, String>),
 }
@@ -432,28 +402,6 @@ struct ActionRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UnitKind {
-    Daemon,
-    Usbguard,
-}
-
-impl UnitKind {
-    fn unit(self) -> &'static str {
-        match self {
-            Self::Daemon => DAEMON_SERVICE,
-            Self::Usbguard => USBGUARD_SERVICE,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Daemon => "usbflow-peer",
-            Self::Usbguard => "usbguard",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UnitOp {
     ToggleActive,
     ToggleEnabled,
@@ -462,14 +410,8 @@ enum UnitOp {
 
 enum ActionJob {
     Http(ActionRequest),
-    ApplyConfig {
-        path: PathBuf,
-    },
-    Unit {
-        path: PathBuf,
-        kind: UnitKind,
-        op: UnitOp,
-    },
+    ApplyConfig { path: PathBuf },
+    Unit { path: PathBuf, op: UnitOp },
     ServiceStatus,
 }
 
@@ -503,33 +445,17 @@ impl UnitStatus {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SystemStatus {
     service: UnitStatus,
-    usbguard: UnitStatus,
 }
 
 const DAEMON_SERVICE: &str = "usbflow-peer.service";
-const USBGUARD_SERVICE: &str = "usbguard.service";
-const SERVICE_CONFIG_PATH: &str = "/etc/usbflow/peer.toml";
+const SERVICE_CONFIG_PATH: &str = "/etc/usbflow/usbflow";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Node,
     Client,
     System,
-    Usbguard,
     Settings,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GuardPanel {
-    Devices,
-    Rules,
-    Parameters,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SystemFocus {
-    Service,
-    Usbguard,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -555,16 +481,10 @@ enum ConfigField {
     AutoApprove,
     AutoAttach,
     OfflineGrace,
-    RetryMs,
-    HandshakeTimeout,
-    MaxSessions,
-    SessionPoll,
-    Modprobe,
-    AutoAuthorize,
     LogLevel,
 }
 
-const CONFIG_FIELDS: [ConfigField; 16] = [
+const CONFIG_FIELDS: [ConfigField; 10] = [
     ConfigField::PeerId,
     ConfigField::Name,
     ConfigField::Listen,
@@ -574,12 +494,6 @@ const CONFIG_FIELDS: [ConfigField; 16] = [
     ConfigField::AutoApprove,
     ConfigField::AutoAttach,
     ConfigField::OfflineGrace,
-    ConfigField::RetryMs,
-    ConfigField::HandshakeTimeout,
-    ConfigField::MaxSessions,
-    ConfigField::SessionPoll,
-    ConfigField::Modprobe,
-    ConfigField::AutoAuthorize,
     ConfigField::LogLevel,
 ];
 
@@ -595,21 +509,12 @@ impl ConfigField {
             Self::AutoApprove => "Auto-approve",
             Self::AutoAttach => "Auto-attach",
             Self::OfflineGrace => "Offline grace (s)",
-            Self::RetryMs => "Retry (ms)",
-            Self::HandshakeTimeout => "Handshake timeout (s)",
-            Self::MaxSessions => "Max sessions",
-            Self::SessionPoll => "Poll sesi (s)",
-            Self::Modprobe => "Modprobe",
-            Self::AutoAuthorize => "Auto-authorize (USBGuard)",
             Self::LogLevel => "Log level",
         }
     }
 
     fn is_bool(self) -> bool {
-        matches!(
-            self,
-            Self::AutoApprove | Self::AutoAttach | Self::Modprobe | Self::AutoAuthorize
-        )
+        matches!(self, Self::AutoApprove | Self::AutoAttach)
     }
 
     fn prompt(self) -> String {
@@ -620,6 +525,21 @@ impl ConfigField {
             _ => "",
         };
         format!("{}{suffix}", self.label())
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::PeerId => "ID unik peer; kosong = hostname",
+            Self::Name => "Nama tampilan di peer lain",
+            Self::Listen => "Satu port untuk HTTP, kontrol, dan USB/IP",
+            Self::Advertise => "Alamat yang dipakai peer lain; kosong = IP koneksi",
+            Self::Peers => "Endpoint peer tujuan yang didial keluar",
+            Self::StateDir => "Tempat local.json, remote.json, dan guard.json",
+            Self::AutoApprove => "Terima peer baru tanpa persetujuan manual",
+            Self::AutoAttach => "Attach otomatis port remote yang aktif",
+            Self::OfflineGrace => "Detik sebelum device peer offline dilepas",
+            Self::LogLevel => "error, warn, info, debug, atau trace",
+        }
     }
 
     fn display(self, cfg: &PeerConfig) -> String {
@@ -643,12 +563,6 @@ impl ConfigField {
             Self::AutoApprove => on_off(cfg.auto_approve),
             Self::AutoAttach => on_off(cfg.auto_attach),
             Self::OfflineGrace => cfg.offline_grace_secs.to_string(),
-            Self::RetryMs => cfg.retry_ms.to_string(),
-            Self::HandshakeTimeout => cfg.handshake_timeout_secs.to_string(),
-            Self::MaxSessions => cfg.max_sessions.to_string(),
-            Self::SessionPoll => cfg.session_poll_secs.to_string(),
-            Self::Modprobe => on_off(cfg.modprobe),
-            Self::AutoAuthorize => on_off(cfg.auto_authorize),
             Self::LogLevel => cfg
                 .log_level
                 .clone()
@@ -666,14 +580,8 @@ impl ConfigField {
             Self::Peers => cfg.peers.join(", "),
             Self::StateDir => cfg.state_dir.display().to_string(),
             Self::OfflineGrace => cfg.offline_grace_secs.to_string(),
-            Self::RetryMs => cfg.retry_ms.to_string(),
-            Self::HandshakeTimeout => cfg.handshake_timeout_secs.to_string(),
-            Self::MaxSessions => cfg.max_sessions.to_string(),
-            Self::SessionPoll => cfg.session_poll_secs.to_string(),
             Self::LogLevel => cfg.log_level.clone().unwrap_or_default(),
-            Self::AutoApprove | Self::AutoAttach | Self::Modprobe | Self::AutoAuthorize => {
-                String::new()
-            }
+            Self::AutoApprove | Self::AutoAttach => String::new(),
         }
     }
 
@@ -685,14 +593,6 @@ impl ConfigField {
             }
             Self::AutoAttach => {
                 cfg.auto_attach = !cfg.auto_attach;
-                true
-            }
-            Self::Modprobe => {
-                cfg.modprobe = !cfg.modprobe;
-                true
-            }
-            Self::AutoAuthorize => {
-                cfg.auto_authorize = !cfg.auto_authorize;
                 true
             }
             _ => false,
@@ -759,22 +659,6 @@ impl ConfigField {
                 cfg.offline_grace_secs = parse_u64(value, "Offline grace", false)?;
                 Ok(())
             }
-            Self::RetryMs => {
-                cfg.retry_ms = parse_u64(value, "Retry", true)?;
-                Ok(())
-            }
-            Self::HandshakeTimeout => {
-                cfg.handshake_timeout_secs = parse_u64(value, "Handshake timeout", true)?;
-                Ok(())
-            }
-            Self::MaxSessions => {
-                cfg.max_sessions = parse_usize(value, "Max sessions", true)?;
-                Ok(())
-            }
-            Self::SessionPoll => {
-                cfg.session_poll_secs = parse_u64(value, "Poll sesi", true)?;
-                Ok(())
-            }
             Self::LogLevel => {
                 let level = value.to_ascii_lowercase();
                 if level.is_empty() {
@@ -790,7 +674,7 @@ impl ConfigField {
                 cfg.log_level = Some(level);
                 Ok(())
             }
-            Self::AutoApprove | Self::AutoAttach | Self::Modprobe | Self::AutoAuthorize => {
+            Self::AutoApprove | Self::AutoAttach => {
                 Err("gunakan Space/Enter untuk mengubah pilihan on/off".into())
             }
         }
@@ -813,22 +697,6 @@ fn non_empty(value: &str) -> Option<String> {
     }
 }
 
-fn next_parameter_value(name: &str, current: &str) -> Option<&'static str> {
-    let (_, values) = PARAMETERS
-        .iter()
-        .find(|(candidate, _)| *candidate == name)?;
-    if values.is_empty() {
-        return None;
-    }
-    let index = values
-        .iter()
-        .position(|value| *value == current)
-        .map(|index| index + 1)
-        .unwrap_or(0)
-        % values.len();
-    Some(values[index])
-}
-
 fn set_socket_addr(slot: &mut String, value: &str, label: &str) -> Result<(), String> {
     value
         .parse::<SocketAddr>()
@@ -839,16 +707,6 @@ fn set_socket_addr(slot: &mut String, value: &str, label: &str) -> Result<(), St
 
 fn parse_u64(value: &str, label: &str, positive: bool) -> Result<u64, String> {
     let number: u64 = value
-        .parse()
-        .map_err(|_| format!("{label} harus berupa angka bulat"))?;
-    if positive && number == 0 {
-        return Err(format!("{label} harus lebih dari 0"));
-    }
-    Ok(number)
-}
-
-fn parse_usize(value: &str, label: &str, positive: bool) -> Result<usize, String> {
-    let number: usize = value
         .parse()
         .map_err(|_| format!("{label} harus berupa angka bulat"))?;
     if positive && number == 0 {
@@ -943,7 +801,6 @@ impl ConfigEditor {
 enum InputTarget {
     AddPeer,
     Config(ConfigField),
-    UsbguardRule,
 }
 
 #[derive(Clone)]
@@ -965,20 +822,13 @@ struct App {
     editor: ConfigEditor,
     node: Remote<NodeSnapshot>,
     client: Remote<ClientSnapshot>,
-    usbguard: Remote<UsbguardSnapshot>,
     screen: Screen,
     node_panel: NodePanel,
     client_panel: ClientPanel,
-    system_focus: SystemFocus,
     node_port_sel: usize,
     node_client_sel: usize,
     client_node_sel: usize,
     client_port_sel: usize,
-    guard_panel: GuardPanel,
-    guard_device_sel: usize,
-    guard_rule_sel: usize,
-    guard_param_sel: usize,
-    guard_permanent: bool,
     input: Option<InputState>,
     help: bool,
     flash: Option<Flash>,
@@ -1002,20 +852,13 @@ impl App {
             editor,
             node: Remote::default(),
             client: Remote::default(),
-            usbguard: Remote::default(),
             screen: initial_screen,
             node_panel: NodePanel::Ports,
             client_panel: ClientPanel::Nodes,
-            system_focus: SystemFocus::Service,
             node_port_sel: 0,
             node_client_sel: 0,
             client_node_sel: 0,
             client_port_sel: 0,
-            guard_panel: GuardPanel::Devices,
-            guard_device_sel: 0,
-            guard_rule_sel: 0,
-            guard_param_sel: 0,
-            guard_permanent: false,
             input: None,
             help: false,
             flash: None,
@@ -1037,19 +880,12 @@ impl App {
                 self.clamp_selections();
             }
             Event::Client(Err(err)) => self.client.error = Some(err),
-            Event::Usbguard(Ok(snapshot)) => {
-                self.usbguard.data = Some(snapshot);
-                self.usbguard.error = None;
-                self.clamp_selections();
-            }
-            Event::Usbguard(Err(err)) => self.usbguard.error = Some(err),
             Event::Action(Ok(message)) => self.set_flash(message, false),
             Event::Action(Err(message)) => self.set_flash(message, true),
             Event::Service(Ok(status)) => self.system_status = Some(status),
             Event::Service(Err(_)) => {
                 self.system_status = Some(SystemStatus {
                     service: UnitStatus::unknown(),
-                    usbguard: UnitStatus::unknown(),
                 });
             }
         }
@@ -1084,23 +920,6 @@ impl App {
             .and_then(|c| c.nodes.get(self.client_node_sel))
             .map_or(0, |node| node.ports.len());
         self.client_port_sel = clamp_index(self.client_port_sel, client_ports);
-
-        let (devices, rules, params) = self
-            .usbguard
-            .data
-            .as_ref()
-            .filter(|snapshot| snapshot.available)
-            .map(|snapshot| {
-                (
-                    snapshot.devices.len(),
-                    snapshot.rules.len(),
-                    snapshot.parameters.len(),
-                )
-            })
-            .unwrap_or((0, 0, 0));
-        self.guard_device_sel = clamp_index(self.guard_device_sel, devices);
-        self.guard_rule_sel = clamp_index(self.guard_rule_sel, rules);
-        self.guard_param_sel = clamp_index(self.guard_param_sel, params);
     }
 
     fn dispatch(&mut self, tx: &Sender<ActionJob>, request: ActionRequest) {
@@ -1115,7 +934,6 @@ impl App {
         action_tx: &Sender<ActionJob>,
         force_node: &AtomicBool,
         force_client: &AtomicBool,
-        force_guard: &AtomicBool,
     ) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Char('c') && ctrl {
@@ -1177,10 +995,6 @@ impl App {
                 self.screen = Screen::Settings;
                 return false;
             }
-            KeyCode::Char('5') => {
-                self.screen = Screen::Usbguard;
-                return false;
-            }
             KeyCode::Char('s') => {
                 self.save_config(action_tx);
                 return false;
@@ -1188,7 +1002,6 @@ impl App {
             KeyCode::Char('r') => {
                 force_node.store(true, Ordering::Relaxed);
                 force_client.store(true, Ordering::Relaxed);
-                force_guard.store(true, Ordering::Relaxed);
                 return false;
             }
             KeyCode::Tab | KeyCode::BackTab => {
@@ -1205,20 +1018,7 @@ impl App {
                             ClientPanel::Ports => ClientPanel::Nodes,
                         };
                     }
-                    Screen::System => {
-                        self.system_focus = match self.system_focus {
-                            SystemFocus::Service => SystemFocus::Usbguard,
-                            SystemFocus::Usbguard => SystemFocus::Service,
-                        };
-                    }
-                    Screen::Usbguard => {
-                        self.guard_panel = match self.guard_panel {
-                            GuardPanel::Devices => GuardPanel::Rules,
-                            GuardPanel::Rules => GuardPanel::Parameters,
-                            GuardPanel::Parameters => GuardPanel::Devices,
-                        };
-                    }
-                    Screen::Settings => {}
+                    Screen::System | Screen::Settings => {}
                 }
                 return false;
             }
@@ -1229,7 +1029,6 @@ impl App {
             Screen::Node => self.handle_node_key(code, action_tx),
             Screen::Client => self.handle_client_key(code, action_tx),
             Screen::System => self.handle_system_key(code, action_tx),
-            Screen::Usbguard => self.handle_guard_key(code, action_tx),
             Screen::Settings => self.handle_settings_key(code),
         }
         false
@@ -1254,33 +1053,6 @@ impl App {
                     body: serde_json::json!({ "action": "add", "endpoint": value }),
                     error_label: format!("tambah {target}"),
                     success: format!("{target} {value} ditambahkan"),
-                };
-                self.dispatch(action_tx, request);
-            }
-            InputTarget::UsbguardRule => {
-                let rule = input.value.trim().to_string();
-                if rule.is_empty() {
-                    self.set_flash("aturan USBGuard tidak boleh kosong", true);
-                    return;
-                }
-                let temporary = !self.guard_permanent;
-                let request = ActionRequest {
-                    endpoint: self.node_endpoint.clone(),
-                    path: "/api/usbguard/rules",
-                    body: serde_json::json!({
-                        "action": "append",
-                        "rule": rule,
-                        "temporary": temporary,
-                    }),
-                    error_label: "tambah aturan USBGuard".into(),
-                    success: format!(
-                        "aturan USBGuard ditambahkan{}",
-                        if temporary {
-                            " (sementara)"
-                        } else {
-                            " (permanen)"
-                        }
-                    ),
                 };
                 self.dispatch(action_tx, request);
             }
@@ -1327,205 +1099,23 @@ impl App {
         }
     }
 
-    fn dispatch_unit(&mut self, action_tx: &Sender<ActionJob>, kind: UnitKind, op: UnitOp) {
+    fn dispatch_unit(&mut self, action_tx: &Sender<ActionJob>, op: UnitOp) {
         let path = self.editor.path.clone();
-        if action_tx.send(ActionJob::Unit { path, kind, op }).is_err() {
+        if action_tx.send(ActionJob::Unit { path, op }).is_err() {
             self.set_flash("worker aksi berhenti", true);
         }
     }
 
-    fn handle_guard_key(&mut self, code: KeyCode, action_tx: &Sender<ActionJob>) {
-        if code == KeyCode::Char('p') {
-            self.guard_permanent = !self.guard_permanent;
-            let mode = if self.guard_permanent {
-                "permanen (menulis rules.conf)"
-            } else {
-                "sementara"
-            };
-            self.set_flash(format!("mode aksi USBGuard: {mode}"), false);
-            return;
-        }
-        match self.guard_panel {
-            GuardPanel::Devices => {
-                let len = self
-                    .usbguard
-                    .data
-                    .as_ref()
-                    .filter(|snapshot| snapshot.available)
-                    .map_or(0, |snapshot| snapshot.devices.len());
-                match code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        self.guard_device_sel = move_selection(self.guard_device_sel, len, -1);
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        self.guard_device_sel = move_selection(self.guard_device_sel, len, 1);
-                    }
-                    KeyCode::Home => self.guard_device_sel = 0,
-                    KeyCode::End => self.guard_device_sel = len.saturating_sub(1),
-                    KeyCode::Char('a') | KeyCode::Char('b') | KeyCode::Char('x') => {
-                        let (target, label) = match code {
-                            KeyCode::Char('a') => ("allow", "allow"),
-                            KeyCode::Char('b') => ("block", "block"),
-                            _ => ("reject", "reject"),
-                        };
-                        let Some(device) = self
-                            .usbguard
-                            .data
-                            .as_ref()
-                            .filter(|snapshot| snapshot.available)
-                            .and_then(|snapshot| snapshot.devices.get(self.guard_device_sel))
-                            .cloned()
-                        else {
-                            self.set_flash("tidak ada device USBGuard terpilih", true);
-                            return;
-                        };
-                        let permanent = self.guard_permanent;
-                        let request = ActionRequest {
-                            endpoint: self.node_endpoint.clone(),
-                            path: "/api/usbguard/devices",
-                            body: serde_json::json!({
-                                "id": device.id,
-                                "target": target,
-                                "permanent": permanent,
-                            }),
-                            error_label: format!("{label} device USBGuard #{}", device.id),
-                            success: format!(
-                                "device #{}: {label}{}",
-                                device.id,
-                                if permanent { " (permanen)" } else { "" }
-                            ),
-                        };
-                        self.dispatch(action_tx, request);
-                    }
-                    _ => {}
-                }
-            }
-            GuardPanel::Rules => {
-                let len = self
-                    .usbguard
-                    .data
-                    .as_ref()
-                    .filter(|snapshot| snapshot.available)
-                    .map_or(0, |snapshot| snapshot.rules.len());
-                match code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        self.guard_rule_sel = move_selection(self.guard_rule_sel, len, -1);
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        self.guard_rule_sel = move_selection(self.guard_rule_sel, len, 1);
-                    }
-                    KeyCode::Home => self.guard_rule_sel = 0,
-                    KeyCode::End => self.guard_rule_sel = len.saturating_sub(1),
-                    KeyCode::Char('a') => {
-                        let mode = if self.guard_permanent {
-                            "permanen"
-                        } else {
-                            "sementara"
-                        };
-                        self.input = Some(InputState {
-                            prompt: format!("Aturan USBGuard ({mode}), mis. allow id 1234:5678"),
-                            value: String::new(),
-                            target: InputTarget::UsbguardRule,
-                        });
-                    }
-                    KeyCode::Char('d') | KeyCode::Delete => {
-                        let Some(rule) = self
-                            .usbguard
-                            .data
-                            .as_ref()
-                            .filter(|snapshot| snapshot.available)
-                            .and_then(|snapshot| snapshot.rules.get(self.guard_rule_sel))
-                            .cloned()
-                        else {
-                            self.set_flash("tidak ada aturan USBGuard terpilih", true);
-                            return;
-                        };
-                        let request = ActionRequest {
-                            endpoint: self.node_endpoint.clone(),
-                            path: "/api/usbguard/rules",
-                            body: serde_json::json!({
-                                "action": "remove",
-                                "id": rule.id,
-                            }),
-                            error_label: format!("hapus aturan USBGuard #{}", rule.id),
-                            success: format!("aturan USBGuard #{} dihapus", rule.id),
-                        };
-                        self.dispatch(action_tx, request);
-                    }
-                    _ => {}
-                }
-            }
-            GuardPanel::Parameters => {
-                let len = self
-                    .usbguard
-                    .data
-                    .as_ref()
-                    .filter(|snapshot| snapshot.available)
-                    .map_or(0, |snapshot| snapshot.parameters.len());
-                match code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        self.guard_param_sel = move_selection(self.guard_param_sel, len, -1);
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        self.guard_param_sel = move_selection(self.guard_param_sel, len, 1);
-                    }
-                    KeyCode::Home => self.guard_param_sel = 0,
-                    KeyCode::End => self.guard_param_sel = len.saturating_sub(1),
-                    KeyCode::Char(' ') | KeyCode::Enter => {
-                        let Some(parameter) = self
-                            .usbguard
-                            .data
-                            .as_ref()
-                            .filter(|snapshot| snapshot.available)
-                            .and_then(|snapshot| snapshot.parameters.get(self.guard_param_sel))
-                            .cloned()
-                        else {
-                            self.set_flash("tidak ada parameter USBGuard terpilih", true);
-                            return;
-                        };
-                        let Some(next) = next_parameter_value(&parameter.name, &parameter.value)
-                        else {
-                            self.set_flash("parameter USBGuard tidak dikenal", true);
-                            return;
-                        };
-                        let request = ActionRequest {
-                            endpoint: self.node_endpoint.clone(),
-                            path: "/api/usbguard/parameters",
-                            body: serde_json::json!({
-                                "name": parameter.name,
-                                "value": next,
-                            }),
-                            error_label: format!("ubah parameter {}", parameter.name),
-                            success: format!("{}: {next}", parameter.name),
-                        };
-                        self.dispatch(action_tx, request);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
     fn handle_system_key(&mut self, code: KeyCode, action_tx: &Sender<ActionJob>) {
-        let kind = match self.system_focus {
-            SystemFocus::Service => UnitKind::Daemon,
-            SystemFocus::Usbguard => UnitKind::Usbguard,
-        };
         match code {
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
-                self.system_focus = SystemFocus::Service;
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.system_focus = SystemFocus::Usbguard;
-            }
             KeyCode::Char(' ') | KeyCode::Enter => {
-                self.dispatch_unit(action_tx, kind, UnitOp::ToggleActive);
+                self.dispatch_unit(action_tx, UnitOp::ToggleActive);
             }
             KeyCode::Char('e') => {
-                self.dispatch_unit(action_tx, kind, UnitOp::ToggleEnabled);
+                self.dispatch_unit(action_tx, UnitOp::ToggleEnabled);
             }
             KeyCode::Char('p') => {
-                self.dispatch_unit(action_tx, kind, UnitOp::Restart);
+                self.dispatch_unit(action_tx, UnitOp::Restart);
             }
             _ => {}
         }
@@ -1852,9 +1442,7 @@ fn spawn_action_worker(rx: Receiver<ActionJob>, tx: Sender<Event>) -> Result<()>
                             .map_err(|err| format!("{}: {err:#}", request.error_label)),
                     ),
                     ActionJob::ApplyConfig { path } => Event::Action(apply_saved_config(&path)),
-                    ActionJob::Unit { path, kind, op } => {
-                        Event::Action(run_unit_action(&path, kind, op))
-                    }
+                    ActionJob::Unit { path, op } => Event::Action(run_unit_action(&path, op)),
                     ActionJob::ServiceStatus => Event::Service(system_status()),
                 };
                 if tx.send(event).is_err() {
@@ -1963,7 +1551,7 @@ fn apply_saved_config(path: &Path) -> Result<String, String> {
 fn start_service_daemon(path: &Path) -> Result<String, String> {
     if !is_service_config(path) {
         return Err(
-            "start/stop hanya untuk config default /etc/usbflow/peer.toml (service usbflow-peer)"
+            "start/stop hanya untuk config default /etc/usbflow/usbflow (service usbflow-peer)"
                 .to_string(),
         );
     }
@@ -1979,7 +1567,7 @@ fn start_service_daemon(path: &Path) -> Result<String, String> {
 fn stop_service_daemon(path: &Path) -> Result<String, String> {
     if !is_service_config(path) {
         return Err(
-            "start/stop hanya untuk config default /etc/usbflow/peer.toml (service usbflow-peer)"
+            "start/stop hanya untuk config default /etc/usbflow/usbflow (service usbflow-peer)"
                 .to_string(),
         );
     }
@@ -2002,8 +1590,7 @@ fn unit_status(unit: &str) -> Result<UnitStatus, String> {
 
 fn system_status() -> Result<SystemStatus, String> {
     let service = unit_status(DAEMON_SERVICE).unwrap_or_else(|_| UnitStatus::unknown());
-    let usbguard = unit_status(USBGUARD_SERVICE).unwrap_or_else(|_| UnitStatus::unknown());
-    Ok(SystemStatus { service, usbguard })
+    Ok(SystemStatus { service })
 }
 
 fn systemctl_checked(args: &[&str], label: &str) -> Result<(), String> {
@@ -2022,44 +1609,24 @@ fn toggle_unit_enabled(unit: &str, status: &UnitStatus, label: &str) -> Result<S
     Ok(format!("{label} {action}"))
 }
 
-fn run_unit_action(path: &Path, kind: UnitKind, op: UnitOp) -> Result<String, String> {
-    if kind == UnitKind::Daemon && !is_service_config(path) {
-        return Err(
-            "kontrol usbflow-peer hanya untuk config default /etc/usbflow/peer.toml".into(),
-        );
+fn run_unit_action(path: &Path, op: UnitOp) -> Result<String, String> {
+    if !is_service_config(path) {
+        return Err("kontrol usbflow-peer hanya untuk config default /etc/usbflow/usbflow".into());
     }
-    let status = unit_status(kind.unit())?;
+    let status = unit_status(DAEMON_SERVICE)?;
     if status.active == "unknown" || !status.installed() {
-        return Err(format!("{} belum terpasang", kind.unit()));
+        return Err(format!("{DAEMON_SERVICE} belum terpasang"));
     }
-    match (kind, op) {
-        (UnitKind::Daemon, UnitOp::ToggleActive) => {
+    match op {
+        UnitOp::ToggleActive => {
             if status.is_active() {
                 stop_service_daemon(path)
             } else {
                 start_service_daemon(path)
             }
         }
-        (UnitKind::Daemon, UnitOp::ToggleEnabled) => {
-            toggle_unit_enabled(kind.unit(), &status, kind.label())
-        }
-        (UnitKind::Daemon, UnitOp::Restart) => start_service_daemon(path),
-        (UnitKind::Usbguard, UnitOp::ToggleActive) => {
-            if status.is_active() {
-                systemctl_checked(&["stop", USBGUARD_SERVICE], "gagal menghentikan usbguard")?;
-                Ok("usbguard dihentikan".into())
-            } else {
-                systemctl_checked(&["start", USBGUARD_SERVICE], "gagal menjalankan usbguard")?;
-                Ok("usbguard dijalankan".into())
-            }
-        }
-        (UnitKind::Usbguard, UnitOp::ToggleEnabled) => {
-            toggle_unit_enabled(kind.unit(), &status, kind.label())
-        }
-        (UnitKind::Usbguard, UnitOp::Restart) => {
-            systemctl_checked(&["restart", USBGUARD_SERVICE], "gagal restart usbguard")?;
-            Ok("usbguard dijalankan ulang".into())
-        }
+        UnitOp::ToggleEnabled => toggle_unit_enabled(DAEMON_SERVICE, &status, "usbflow-peer"),
+        UnitOp::Restart => start_service_daemon(path),
     }
 }
 
@@ -2091,7 +1658,6 @@ pub fn run(options: TuiOptions) -> Result<()> {
     let (action_tx, action_rx) = mpsc::channel();
     let force_node = Arc::new(AtomicBool::new(false));
     let force_client = Arc::new(AtomicBool::new(false));
-    let force_guard = Arc::new(AtomicBool::new(false));
 
     spawn_poller(
         node_endpoint.clone(),
@@ -2109,14 +1675,6 @@ pub fn run(options: TuiOptions) -> Result<()> {
         options.refresh,
         Event::Client,
     )?;
-    spawn_poller(
-        node_endpoint.clone(),
-        "/api/usbguard",
-        event_tx.clone(),
-        Arc::clone(&force_guard),
-        options.refresh,
-        Event::Usbguard,
-    )?;
     spawn_action_worker(action_rx, event_tx)?;
 
     let editor = ConfigEditor::load(options.config_path);
@@ -2133,7 +1691,6 @@ pub fn run(options: TuiOptions) -> Result<()> {
             if was_action {
                 force_node.store(true, Ordering::Relaxed);
                 force_client.store(true, Ordering::Relaxed);
-                force_guard.store(true, Ordering::Relaxed);
                 let _ = action_tx.send(ActionJob::ServiceStatus);
             }
         }
@@ -2146,7 +1703,7 @@ pub fn run(options: TuiOptions) -> Result<()> {
         if event::poll(Duration::from_millis(100))? {
             if let CrosstermEvent::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press
-                    && app.handle_key(key, &action_tx, &force_node, &force_client, &force_guard)
+                    && app.handle_key(key, &action_tx, &force_node, &force_client)
                 {
                     break;
                 }
@@ -2339,6 +1896,32 @@ fn unit_spans(label: &str, status: Option<&UnitStatus>) -> Vec<Span<'static>> {
     ]
 }
 
+fn guard_spans(guard: Option<&GuardSnapshot>) -> Vec<Span<'static>> {
+    let (dot, color, text) = match guard {
+        None => ("◌", MUTED, "menunggu"),
+        Some(guard) if guard.error.is_some() => ("●", RED, "gangguan"),
+        Some(guard) if guard.active => ("●", GREEN, "aktif"),
+        Some(_) => ("○", MUTED, "siaga"),
+    };
+    let mut spans = vec![
+        Span::styled(format!("{dot} "), Style::default().fg(color)),
+        Span::styled("flowguard ", muted()),
+        Span::styled(
+            text,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(guard) = guard {
+        if guard.active {
+            spans.push(Span::styled(
+                format!(" · {} port", guard.locked_ports),
+                muted(),
+            ));
+        }
+    }
+    spans
+}
+
 fn separator() -> Span<'static> {
     Span::styled("  ·  ", Style::default().fg(DIM))
 }
@@ -2370,7 +1953,6 @@ fn draw(frame: &mut Frame, app: &App) {
         Screen::Node => render_node_screen(frame, chunks[2], app),
         Screen::Client => render_client_screen(frame, chunks[2], app),
         Screen::System => render_system_screen(frame, chunks[2], app),
-        Screen::Usbguard => render_usbguard_screen(frame, chunks[2], app),
         Screen::Settings => render_settings_screen(frame, chunks[2], app),
     }
     render_footer(frame, chunks[3], chunks[4], app);
@@ -2423,8 +2005,6 @@ fn render_nav(frame: &mut Frame, area: Rect, app: &App) {
             app.screen == Screen::Settings,
             app.editor.dirty,
         ),
-        Span::raw(" "),
-        tab("5", "USBGuard", app.screen == Screen::Usbguard, false),
     ]);
     frame.render_widget(Paragraph::new(line).style(base()), area);
 }
@@ -2438,8 +2018,9 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     let service = app.system_status.as_ref().map(|status| &status.service);
     spans.extend(unit_spans("service", service));
     spans.push(separator());
-    let usbguard = app.system_status.as_ref().map(|status| &status.usbguard);
-    spans.extend(unit_spans("usbguard", usbguard));
+    spans.extend(guard_spans(
+        app.node.data.as_ref().and_then(|node| node.guard.as_ref()),
+    ));
     frame.render_widget(Paragraph::new(Line::from(spans)).style(base()), area);
 }
 
@@ -2861,262 +2442,23 @@ fn render_client_detail(frame: &mut Frame, area: Rect, app: &App, snapshot: &Cli
     frame.render_widget(Paragraph::new(Line::from(spans)).style(base()), area);
 }
 
-fn render_usbguard_screen(frame: &mut Frame, area: Rect, app: &App) {
-    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(4)]).split(area);
-    let Some(snapshot) = app.usbguard.data.as_ref() else {
-        render_unavailable(
-            frame,
-            area,
-            "USBGuard",
-            &format!("{}/api/usbguard", app.node_endpoint.url),
-            app.usbguard.error.as_deref(),
-        );
-        return;
-    };
-    if !snapshot.available {
-        let block = panel_block("USBGuard", false);
-        let message = snapshot
-            .error
-            .clone()
-            .unwrap_or_else(|| "daemon atau CLI USBGuard tidak tersedia".into());
-        let lines = vec![
-            Line::from(Span::styled(
-                "USBGuard tidak tersedia",
-                Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(message, muted())),
-            Line::from(""),
-            Line::from(Span::styled(
-                "usbflow tetap berjalan memakai fallback otorisasi sysfs; pasang dan jalankan usbguard.service untuk mengelola kebijakan.",
-                muted(),
-            )),
-        ];
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(block)
-                .style(base())
-                .wrap(Wrap { trim: true }),
-            chunks[1],
-        );
-        return;
-    }
-
-    let panel_name = match app.guard_panel {
-        GuardPanel::Devices => "Perangkat",
-        GuardPanel::Rules => "Aturan",
-        GuardPanel::Parameters => "Parameter",
-    };
-    let mode = if app.guard_permanent {
-        Span::styled("permanen", Style::default().fg(YELLOW))
-    } else {
-        Span::styled("sementara", Style::default().fg(MUTED))
-    };
-    let mut summary = vec![
-        Span::raw(" "),
-        Span::styled("panel ", muted()),
-        Span::styled(
-            format!("{panel_name} (Tab)"),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        separator(),
-        Span::styled("mode ", muted()),
-        mode,
-        separator(),
-        Span::styled("auto-authorize ", muted()),
-        Span::styled(
-            if snapshot.auto_authorize { "on" } else { "off" },
-            if snapshot.auto_authorize {
-                Style::default().fg(GREEN)
-            } else {
-                muted()
-            },
-        ),
-        separator(),
-        Span::styled(
-            format!(
-                "{} device · {} aturan",
-                snapshot.devices.len(),
-                snapshot.rules.len()
-            ),
-            muted(),
-        ),
-    ];
-    if let Some(error) = &snapshot.error {
-        summary.push(Span::styled(format!("  ! {error}"), red()));
-    }
-    frame.render_widget(Paragraph::new(Line::from(summary)).style(base()), chunks[0]);
-
-    match app.guard_panel {
-        GuardPanel::Devices => {
-            let rows: Vec<Row> = snapshot
-                .devices
-                .iter()
-                .map(|device| {
-                    let mut meta = Vec::new();
-                    if let Some(vid_pid) = &device.vid_pid {
-                        meta.push(vid_pid.clone());
-                    }
-                    if let Some(port) = &device.via_port {
-                        meta.push(format!("port {port}"));
-                    }
-                    if let Some(serial) = &device.serial {
-                        meta.push(format!("serial {serial}"));
-                    }
-                    if let Some(label) = &device.label {
-                        meta.push(format!("label {label}"));
-                    }
-                    Row::new(vec![
-                        Cell::from(device.id.to_string()).style(muted()),
-                        Cell::from(device.target.clone()).style(target_style(&device.target)),
-                        Cell::from(device.name.clone().unwrap_or_else(|| "(tanpa nama)".into()))
-                            .style(Style::default().fg(TEXT)),
-                        Cell::from(meta.join(" · ")).style(muted()),
-                    ])
-                })
-                .collect();
-            render_guard_table(
-                frame,
-                chunks[1],
-                "Perangkat USBGuard",
-                ["ID", "TARGET", "PERANGKAT", "INFO"],
-                [
-                    Constraint::Length(6),
-                    Constraint::Length(9),
-                    Constraint::Min(16),
-                    Constraint::Length(28),
-                ],
-                rows,
-                app.guard_device_sel,
-            );
-        }
-        GuardPanel::Rules => {
-            let rows: Vec<Row> = snapshot
-                .rules
-                .iter()
-                .map(|rule| {
-                    Row::new(vec![
-                        Cell::from(rule.id.to_string()).style(muted()),
-                        Cell::from(rule.target.clone()).style(target_style(&rule.target)),
-                        Cell::from(rule.rule.clone()).style(Style::default().fg(TEXT)),
-                    ])
-                })
-                .collect();
-            render_guard_table(
-                frame,
-                chunks[1],
-                "Aturan USBGuard",
-                ["ID", "TARGET", "ATURAN"],
-                [
-                    Constraint::Length(6),
-                    Constraint::Length(9),
-                    Constraint::Min(24),
-                ],
-                rows,
-                app.guard_rule_sel,
-            );
-        }
-        GuardPanel::Parameters => {
-            let rows: Vec<Row> = snapshot
-                .parameters
-                .iter()
-                .map(|parameter| {
-                    Row::new(vec![
-                        Cell::from(parameter.name.clone()).style(muted()),
-                        Cell::from(parameter.value.clone())
-                            .style(Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
-                    ])
-                })
-                .collect();
-            render_guard_table(
-                frame,
-                chunks[1],
-                "Parameter USBGuard",
-                ["NAMA", "NILAI"],
-                [Constraint::Length(24), Constraint::Min(16)],
-                rows,
-                app.guard_param_sel,
-            );
-        }
-    }
-}
-
-fn target_style(target: &str) -> Style {
-    match target {
-        "allow" => Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
-        "block" => Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
-        "reject" => Style::default().fg(RED).add_modifier(Modifier::BOLD),
-        _ => muted(),
-    }
-}
-
-fn render_guard_table<const N: usize>(
-    frame: &mut Frame,
-    area: Rect,
-    title: &'static str,
-    headers: [&'static str; N],
-    widths: [Constraint; N],
-    rows: Vec<Row>,
-    selection: usize,
-) {
-    let block = panel_block(title, true);
-    if rows.is_empty() {
-        let text = "Tidak ada data. Tekan r untuk menyegarkan.";
-        frame.render_widget(
-            Paragraph::new(Span::styled(text, muted()))
-                .block(block)
-                .style(base()),
-            area,
-        );
-        return;
-    }
-    let header = Row::new(headers).style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD));
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(block)
-        .style(base())
-        .column_spacing(2)
-        .row_highlight_style(row_highlight(true));
-    let mut state = TableState::default();
-    state.select(Some(selection));
-    frame.render_stateful_widget(table, area, &mut state);
-}
-
 fn render_system_screen(frame: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::vertical([
-        Constraint::Min(6),
+        Constraint::Min(7),
         Constraint::Length(1),
         Constraint::Min(6),
     ])
     .split(area);
     let service = app.system_status.as_ref().map(|status| &status.service);
-    let usbguard = app.system_status.as_ref().map(|status| &status.usbguard);
-    render_unit_card(
-        frame,
-        chunks[0],
-        UnitKind::Daemon,
-        service,
-        app.system_focus == SystemFocus::Service,
-        app,
-    );
-    render_unit_card(
+    render_service_card(frame, chunks[0], service, app);
+    render_guard_card(
         frame,
         chunks[2],
-        UnitKind::Usbguard,
-        usbguard,
-        app.system_focus == SystemFocus::Usbguard,
-        app,
+        app.node.data.as_ref().and_then(|node| node.guard.as_ref()),
     );
 }
 
-fn render_unit_card(
-    frame: &mut Frame,
-    area: Rect,
-    kind: UnitKind,
-    status: Option<&UnitStatus>,
-    focused: bool,
-    app: &App,
-) {
+fn render_service_card(frame: &mut Frame, area: Rect, status: Option<&UnitStatus>, app: &App) {
     let (dot, color, label) = unit_summary(status);
     let mut status_spans = vec![
         Span::styled(
@@ -3145,48 +2487,122 @@ fn render_unit_card(
             ));
         }
     }
-    let detail = match kind {
-        UnitKind::Daemon => {
-            let config = if is_service_config(&app.editor.path) {
-                "config default"
-            } else {
-                "config kustom"
-            };
-            format!("{DAEMON_SERVICE} · {config}")
-        }
-        UnitKind::Usbguard => {
-            let auth = if app.editor.draft.auto_authorize {
-                "on"
-            } else {
-                "off"
-            };
-            format!("{USBGUARD_SERVICE} · auto-authorize {auth}")
-        }
+    let config = if is_service_config(&app.editor.path) {
+        "config default"
+    } else {
+        "config kustom"
     };
-    let mut lines = vec![
+    let lines = vec![
         Line::from(status_spans),
         Line::from(""),
-        Line::from(Span::styled(detail, muted())),
-    ];
-    if focused {
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
+        Line::from(Span::styled(
+            format!("{DAEMON_SERVICE} · {config}"),
+            muted(),
+        )),
+        Line::from(Span::styled(
+            "Kirim dan terima berjalan dalam satu daemon dan satu port.",
+            Style::default().fg(DIM),
+        )),
+        Line::from(""),
+        Line::from(vec![
             Span::styled(" Space ", key_style()),
             Span::styled("aktif/nonaktif   ", muted()),
             Span::styled(" e ", key_style()),
             Span::styled("enable/disable   ", muted()),
             Span::styled(" p ", key_style()),
             Span::styled("restart", muted()),
-        ]));
-    }
-    let block = panel_block(kind.label(), focused).padding(Padding::new(1, 1, 1, 0));
+        ]),
+    ];
+    let block = panel_block("Service", true).padding(Padding::new(1, 1, 1, 0));
     frame.render_widget(Paragraph::new(lines).block(block).style(base()), area);
 }
 
+fn render_guard_card(frame: &mut Frame, area: Rect, guard: Option<&GuardSnapshot>) {
+    let mut lines = Vec::new();
+    match guard {
+        None => {
+            lines.push(Line::from(Span::styled("Menunggu data kirim", muted())));
+        }
+        Some(guard) => {
+            let (dot, color, text) = if guard.error.is_some() {
+                ("●", RED, "gangguan")
+            } else if guard.active {
+                ("●", GREEN, "aktif")
+            } else {
+                ("○", MUTED, "siaga")
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{dot} "),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    text,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                separator(),
+                Span::styled("port terkunci ", muted()),
+                Span::styled(
+                    guard.locked_ports.to_string(),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(""));
+            if guard.controllers.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "Tidak ada controller yang dikunci.",
+                    muted(),
+                )));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled("Controller ", muted()),
+                    Span::styled(guard.controllers.join(", "), Style::default().fg(TEXT)),
+                ]));
+            }
+            lines.push(Line::from(Span::styled(
+                "Port aktif dikunci sampai usbip-host mengambil alih; port lain tetap bebas.",
+                Style::default().fg(DIM),
+            )));
+            if let Some(error) = &guard.error {
+                lines.push(Line::from(Span::styled(error.clone(), red())));
+            }
+        }
+    }
+    let block = panel_block("FlowGuard", false).padding(Padding::new(1, 1, 1, 0));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(base())
+            .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
 fn render_settings_screen(frame: &mut Frame, area: Rect, app: &App) {
-    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(4)]).split(area);
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(4),
+    ])
+    .split(area);
     render_settings_summary(frame, chunks[0], app);
-    render_config_fields(frame, chunks[1], app);
+    let hint = CONFIG_FIELDS
+        .get(app.editor.selection)
+        .map(|field| field.hint())
+        .unwrap_or("Pilih baris untuk melihat petunjuk");
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                "› ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(hint, muted()),
+        ]))
+        .style(base()),
+        chunks[1],
+    );
+    render_config_fields(frame, chunks[2], app);
 }
 
 fn render_settings_summary(frame: &mut Frame, area: Rect, app: &App) {
@@ -3290,12 +2706,11 @@ fn render_footer(frame: &mut Frame, hint_area: Rect, flash_area: Rect, app: &App
         (Screen::Client, _, ClientPanel::Ports) => {
             "↑↓ pilih · Space attach · Tab peer · 1-4 · ? bantuan · q keluar"
         }
-        (Screen::System, _, _) => "↑↓ pilih · 1-5 layar · ? bantuan · q keluar",
-        (Screen::Usbguard, _, _) => {
-            "↑↓ pilih · Tab panel · p permanen · 1-5 layar · ? bantuan · q keluar"
+        (Screen::System, _, _) => {
+            "Space aktif/nonaktif · e enable · p restart · 1-4 layar · q keluar"
         }
         (Screen::Settings, _, _) => {
-            "↑↓ pilih · Enter ubah · s simpan · 1-5 layar · ? bantuan · q keluar"
+            "↑↓ pilih · Enter ubah · s simpan · 1-4 layar · ? bantuan · q keluar"
         }
     };
     frame.render_widget(
@@ -3327,7 +2742,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
     let lines = vec![
         heading("Umum"),
         Line::from(Span::styled(
-            "  q keluar · r segar · 1 Kirim · 2 Terima · 3 Sistem · 4 Atur · 5 USBGuard",
+            "  q keluar · r segar · 1 Kirim · 2 Terima · 3 Sistem · 4 Atur",
             Style::default().fg(TEXT),
         )),
         Line::from(""),
@@ -3351,17 +2766,9 @@ fn render_help(frame: &mut Frame, area: Rect) {
             Style::default().fg(TEXT),
         )),
         Line::from(""),
-        heading("USBGuard"),
+        heading("FlowGuard"),
         Line::from(Span::styled(
-            "  Tab panel · p permanen/sementara · ↑↓ pilih",
-            Style::default().fg(TEXT),
-        )),
-        Line::from(Span::styled(
-            "  Device: a allow · b block · x reject",
-            Style::default().fg(TEXT),
-        )),
-        Line::from(Span::styled(
-            "  Aturan: a tambah · d hapus   ·   Parameter: Enter/Space ubah",
+            "  Selalu aktif per port: port dipakai dikunci, port bebas tetap bebas.",
             Style::default().fg(TEXT),
         )),
         Line::from(""),
@@ -3385,7 +2792,6 @@ fn render_input(frame: &mut Frame, area: Rect, input: &InputState) {
     let title = match input.target {
         InputTarget::AddPeer => "Tambah peer",
         InputTarget::Config(_) => "Ubah setelan",
-        InputTarget::UsbguardRule => "Tambah aturan USBGuard",
     };
     let lines = vec![
         Line::from(Span::styled(input.prompt.as_str(), muted())),
@@ -3443,175 +2849,42 @@ mod tests {
     #[test]
     fn system_screen_keys_dispatch_unit_actions() {
         let dir = tempfile::tempdir().unwrap();
-        let editor = ConfigEditor::load(dir.path().join("peer.toml"));
+        let editor = ConfigEditor::load(dir.path().join("usbflow"));
         let send = HttpEndpoint::parse("http://127.0.0.1:8080/send").unwrap();
         let receive = HttpEndpoint::parse("http://127.0.0.1:8080/receive").unwrap();
         let mut app = App::new(send, receive, editor);
         let (tx, rx) = mpsc::channel();
         let node_force = AtomicBool::new(false);
         let client_force = AtomicBool::new(false);
-        let guard_force = AtomicBool::new(false);
 
         app.screen = Screen::System;
-        app.system_focus = SystemFocus::Service;
         app.handle_key(
             KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
             &tx,
             &node_force,
             &client_force,
-            &guard_force,
         );
         assert!(matches!(
             rx.try_recv().unwrap(),
             ActionJob::Unit {
-                kind: UnitKind::Daemon,
                 op: UnitOp::ToggleActive,
                 ..
             }
         ));
 
-        app.system_focus = SystemFocus::Usbguard;
         app.handle_key(
             KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
             &tx,
             &node_force,
             &client_force,
-            &guard_force,
         );
         assert!(matches!(
             rx.try_recv().unwrap(),
             ActionJob::Unit {
-                kind: UnitKind::Usbguard,
                 op: UnitOp::ToggleEnabled,
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn usbguard_screen_dispatches_device_rule_and_parameter_actions() {
-        let dir = tempfile::tempdir().unwrap();
-        let editor = ConfigEditor::load(dir.path().join("peer.toml"));
-        let send = HttpEndpoint::parse("http://127.0.0.1:8080/send").unwrap();
-        let receive = HttpEndpoint::parse("http://127.0.0.1:8080/receive").unwrap();
-        let mut app = App::new(send, receive, editor);
-        app.usbguard.data = Some(UsbguardSnapshot {
-            available: true,
-            error: None,
-            auto_authorize: true,
-            devices: vec![UsbguardRule {
-                id: 7,
-                target: "block".into(),
-                rule: "block id 1234:5678".into(),
-                name: Some("Phone".into()),
-                serial: None,
-                vid_pid: Some("1234:5678".into()),
-                via_port: Some("1-2".into()),
-                label: None,
-            }],
-            rules: vec![UsbguardRule {
-                id: 9,
-                target: "block".into(),
-                rule: "block via-port \"1-2\" label \"usbflow\"".into(),
-                name: None,
-                serial: None,
-                vid_pid: None,
-                via_port: Some("1-2".into()),
-                label: Some("usbflow".into()),
-            }],
-            parameters: vec![UsbguardParameter {
-                name: "ImplicitPolicyTarget".into(),
-                value: "block".into(),
-            }],
-        });
-        app.screen = Screen::Usbguard;
-        app.handle_key(
-            KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE),
-            &mpsc::channel().0,
-            &AtomicBool::new(false),
-            &AtomicBool::new(false),
-            &AtomicBool::new(false),
-        );
-        let (tx, rx) = mpsc::channel();
-        let node_force = AtomicBool::new(false);
-        let client_force = AtomicBool::new(false);
-        let guard_force = AtomicBool::new(false);
-
-        app.handle_key(
-            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
-            &tx,
-            &node_force,
-            &client_force,
-            &guard_force,
-        );
-        assert!(app.guard_permanent);
-        app.handle_key(
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
-            &tx,
-            &node_force,
-            &client_force,
-            &guard_force,
-        );
-        let ActionJob::Http(request) = rx.try_recv().unwrap() else {
-            panic!("expected HTTP action");
-        };
-        assert_eq!(request.path, "/api/usbguard/devices");
-        assert_eq!(request.body["id"], 7);
-        assert_eq!(request.body["target"], "allow");
-        assert_eq!(request.body["permanent"], true);
-
-        app.guard_panel = GuardPanel::Rules;
-        app.handle_key(
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
-            &tx,
-            &node_force,
-            &client_force,
-            &guard_force,
-        );
-        let Some(input) = app.input.take() else {
-            panic!("expected rule input");
-        };
-        app.submit_input(
-            InputState {
-                value: "allow id 1234:5678".into(),
-                ..input
-            },
-            &tx,
-        );
-        let ActionJob::Http(request) = rx.try_recv().unwrap() else {
-            panic!("expected HTTP action");
-        };
-        assert_eq!(request.path, "/api/usbguard/rules");
-        assert_eq!(request.body["action"], "append");
-        assert_eq!(request.body["temporary"], false);
-
-        app.handle_key(
-            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
-            &tx,
-            &node_force,
-            &client_force,
-            &guard_force,
-        );
-        let ActionJob::Http(request) = rx.try_recv().unwrap() else {
-            panic!("expected HTTP action");
-        };
-        assert_eq!(request.body["action"], "remove");
-        assert_eq!(request.body["id"], 9);
-
-        app.guard_panel = GuardPanel::Parameters;
-        app.handle_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &tx,
-            &node_force,
-            &client_force,
-            &guard_force,
-        );
-        let ActionJob::Http(request) = rx.try_recv().unwrap() else {
-            panic!("expected HTTP action");
-        };
-        assert_eq!(request.path, "/api/usbguard/parameters");
-        assert_eq!(request.body["name"], "ImplicitPolicyTarget");
-        assert_eq!(request.body["value"], "reject");
     }
 
     #[test]
@@ -3658,7 +2931,7 @@ mod tests {
     #[test]
     fn reads_listen_from_config() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join("usbflow");
         fs::write(&path, "listen = \"0.0.0.0:9123\"\n").unwrap();
         assert_eq!(
             web_url_from_config(&path, "http://fallback").unwrap(),
@@ -3768,7 +3041,7 @@ mod tests {
     #[test]
     fn config_editor_starts_and_saves_all_settings() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("etc").join("peer.toml");
+        let path = dir.path().join("etc").join("usbflow");
         let editor = ConfigEditor::load(path.clone());
         assert!(!editor.exists);
         assert_eq!(editor.status(), "belum ada file");
@@ -3801,22 +3074,8 @@ mod tests {
             .unwrap();
         assert!(ConfigField::AutoApprove.toggle(&mut editor.draft));
         assert!(ConfigField::AutoAttach.toggle(&mut editor.draft));
-        assert!(ConfigField::Modprobe.toggle(&mut editor.draft));
-        assert!(ConfigField::AutoAuthorize.toggle(&mut editor.draft));
         ConfigField::OfflineGrace
             .apply(&mut editor.draft, "9")
-            .unwrap();
-        ConfigField::RetryMs
-            .apply(&mut editor.draft, "250")
-            .unwrap();
-        ConfigField::HandshakeTimeout
-            .apply(&mut editor.draft, "7")
-            .unwrap();
-        ConfigField::MaxSessions
-            .apply(&mut editor.draft, "8")
-            .unwrap();
-        ConfigField::SessionPoll
-            .apply(&mut editor.draft, "3")
             .unwrap();
         ConfigField::LogLevel
             .apply(&mut editor.draft, "debug")
@@ -3837,21 +3096,15 @@ mod tests {
         assert!(!loaded.auto_approve);
         assert!(!loaded.auto_attach);
         assert_eq!(loaded.offline_grace_secs, 9);
-        assert_eq!(loaded.retry_ms, 250);
-        assert_eq!(loaded.handshake_timeout_secs, 7);
-        assert_eq!(loaded.max_sessions, 8);
-        assert_eq!(loaded.session_poll_secs, 3);
-        assert!(!loaded.modprobe);
-        assert!(!loaded.auto_authorize);
         assert_eq!(loaded.log_level.as_deref(), Some("debug"));
     }
 
     #[test]
     fn only_default_config_path_is_managed_by_systemd_service() {
         assert!(is_service_config(Path::new(SERVICE_CONFIG_PATH)));
-        assert!(!is_service_config(Path::new("/tmp/peer.toml")));
+        assert!(!is_service_config(Path::new("/tmp/usbflow")));
         let dir = tempfile::tempdir().unwrap();
-        let custom = dir.path().join("peer.toml");
+        let custom = dir.path().join("usbflow");
         fs::write(&custom, "peer_id = \"x\"\n").unwrap();
         let result = apply_saved_config(&custom).unwrap();
         assert!(result.contains("config kustom"));
@@ -3860,7 +3113,7 @@ mod tests {
     #[test]
     fn config_editor_refuses_to_overwrite_unreadable_config_without_confirmation() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("peer.toml");
+        let path = dir.path().join("usbflow");
         fs::write(&path, "not = [valid toml\n").unwrap();
         let mut editor = ConfigEditor::load(path.clone());
         assert!(editor.exists);
@@ -3883,9 +3136,8 @@ mod tests {
         assert!(ConfigField::Peers
             .apply(&mut cfg, "10.8.0.1:3240, bad:port")
             .is_err());
-        assert!(ConfigField::RetryMs.apply(&mut cfg, "0").is_err());
+        assert!(ConfigField::OfflineGrace.apply(&mut cfg, "abc").is_err());
         assert!(ConfigField::LogLevel.apply(&mut cfg, "verbose").is_err());
-        assert!(ConfigField::MaxSessions.apply(&mut cfg, "0").is_err());
     }
 
     #[test]

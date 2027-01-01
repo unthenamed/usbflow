@@ -187,7 +187,7 @@ impl ClientDaemon {
         }
         let mut state: ClientState = load_or_default(&cfg.state_file)?;
         // Config is authoritative when it changes: clear the dashboard
-        // override so the edited `peer.toml` value takes effect on restart.
+        // override so the edited `/etc/usbflow/usbflow` value takes effect on restart.
         if apply_config_auto_approve(&mut state, cfg.auto_approve) {
             if let Err(err) = save(&cfg.state_file, &state) {
                 tracing::warn!(error = %err, "cannot persist applied config default");
